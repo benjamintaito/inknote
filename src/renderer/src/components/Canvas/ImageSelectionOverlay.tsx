@@ -11,9 +11,9 @@
  *   canvasX = (screenX - offsetX) / scale
  */
 
-import { useState, useRef, useCallback, useEffect, RefObject } from 'react'
+import { useState, useRef, useCallback, useEffect, type RefObject } from 'react'
 import type { PageImage, Viewport } from '@shared/types'
-import type { ImageUpdateOptions } from '../../hooks/useUndoRedo'
+import type { ImageUpdateOptions } from '../../hooks/undoHistory'
 import { useNotebookStore } from '../../stores/notebookStore'
 import { useToolStore } from '../../stores/toolStore'
 
@@ -248,8 +248,12 @@ export default function ImageSelectionOverlay({
     } else if (dr.mode === 'rotate') {
       const cx = dr.origImg.x + dr.origImg.width  / 2
       const cy = dr.origImg.y + dr.origImg.height / 2
+      // toScreen() is container-relative; the pointer position is not
+      const rect = containerRef.current?.getBoundingClientRect()
       const { sx: cxS, sy: cyS } = toScreen(cx, cy)
-      const angle = Math.atan2(e.clientY - cyS, e.clientX - cxS) * (180 / Math.PI) + 90
+      const px = e.clientX - (rect?.left ?? 0)
+      const py = e.clientY - (rect?.top ?? 0)
+      const angle = Math.atan2(py - cyS, px - cxS) * (180 / Math.PI) + 90
       const snapped = e.shiftKey ? Math.round(angle / 15) * 15 : angle
       preview({ rotation: snapped })
     } else {
@@ -287,8 +291,7 @@ export default function ImageSelectionOverlay({
     // Commit the drag as one undo step, from the pre-drag state
     const before: Partial<PageImage> = {}
     for (const k of Object.keys(dr.last) as (keyof PageImage)[]) {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      ;(before as any)[k] = dr.origImg[k]
+      Object.assign(before, { [k]: dr.origImg[k] })
     }
     onUpdateImage(dr.origImg.id, dr.last, { before })
   }, [onUpdateImage])

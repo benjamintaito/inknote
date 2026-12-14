@@ -18,6 +18,11 @@ export interface TouchGestureHandlerOptions {
    */
   isPenActive?: () => boolean
   /**
+   * Palm filter, called for every touch event. A contact it rejects never
+   * takes part in a gesture (see PalmRejection).
+   */
+  shouldProcessTouch?: (e: PointerEvent) => boolean
+  /**
    * Inertia decay factor per animation frame (0–1).
    * 0.92 (default) gives ~300ms coast; 0.96 is slower/smoother.
    */
@@ -37,6 +42,9 @@ function mid(a: TInfo, b: TInfo) {
 function dist(a: TInfo, b: TInfo) {
   return Math.hypot(b.x - a.x, b.y - a.y)
 }
+
+/** A lift this long after the last move counts as "stopped": no inertia. */
+const INERTIA_MAX_PAUSE_MS = 80
 
 // ── Handler ────────────────────────────────────────────────────────────────────
 
@@ -68,6 +76,7 @@ export class TouchGestureHandler {
   // Inertia
   private velX = 0
   private velY = 0
+  private lastMoveMs = 0
   private rafId: number | null = null
 
   constructor(element: HTMLElement, options: TouchGestureHandlerOptions) {
@@ -116,7 +125,9 @@ export class TouchGestureHandler {
 
   private readonly onPointerDown = (e: PointerEvent): void => {
     if (e.pointerType !== 'touch') return
+    const accepted = this.opts.shouldProcessTouch?.(e) ?? true
     if (this.opts.isPenActive?.()) { this.reset(); return }
+    if (!accepted) return
 
     this.pointers.set(e.pointerId, this.toLocal(e))
 
@@ -136,7 +147,11 @@ export class TouchGestureHandler {
 
   private readonly onPointerMove = (e: PointerEvent): void => {
     if (e.pointerType !== 'touch') return
+    const accepted = this.opts.shouldProcessTouch?.(e) ?? true
     if (!this.pointers.has(e.pointerId)) return
+    // The pen came down (or the contact turned out to be a palm) mid-gesture:
+    // drop the gesture instead of moving the page under the pen.
+    if (!accepted || this.opts.isPenActive?.()) { this.reset(); return }
 
     this.pointers.set(e.pointerId, this.toLocal(e))
 
@@ -169,6 +184,7 @@ export class TouchGestureHandler {
     // Store instantaneous velocity for inertia (pan component only)
     this.velX = dx
     this.velY = dy
+    this.lastMoveMs = e.timeStamp
 
     this.activeMid  = curMid
     this.activeDist = curDist
@@ -176,16 +192,25 @@ export class TouchGestureHandler {
 
   private readonly onPointerUp = (e: PointerEvent): void => {
     if (e.pointerType !== 'touch') return
-    this.pointers.delete(e.pointerId)
-    if (this.pointers.size < 2) {
+    this.opts.shouldProcessTouch?.(e)
+    if (!this.pointers.delete(e.pointerId)) return
+    if (this.pointers.size < 2 && this.activeMid !== null) {
+      // The gesture ends when the second-to-last finger lifts. Coast only if
+      // the fingers were still moving: a velocity left over from an earlier
+      // move would make the page drift after a pause.
       this.activeMid  = null
       this.activeDist = 0
+      if (e.timeStamp - this.lastMoveMs > INERTIA_MAX_PAUSE_MS) {
+        this.velX = 0
+        this.velY = 0
+      }
       this.startInertia()
     }
   }
 
   private readonly onPointerCancel = (e: PointerEvent): void => {
     if (e.pointerType !== 'touch') return
+    this.opts.shouldProcessTouch?.(e)
     this.pointers.delete(e.pointerId)
     if (this.pointers.size < 2) {
       this.reset()
@@ -204,7 +229,7 @@ export class TouchGestureHandler {
   // ── Lifecycle ──────────────────────────────────────────────────────────────
 
   private attach() {
-    const p = { passive: false } as EventListenerOptions
+    const p: AddEventListenerOptions = { passive: false }
     this.el.addEventListener('pointerdown',   this.onPointerDown,   p)
     this.el.addEventListener('pointermove',   this.onPointerMove,   p)
     this.el.addEventListener('pointerup',     this.onPointerUp)
