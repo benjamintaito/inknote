@@ -1,43 +1,44 @@
 /**
  * file-manager.ts — Filesystem operations for InkNote.
  *
- * Directory layout (under app.getPath('userData')):
+ * Directory layout (under the data root, `<userData>/data/notebooks`):
  *
- *   data/
- *     notebooks/
- *       {notebook-id}/
- *         pages/
- *           page-{page-id}.json    ← stroke data (atomic write)
- *         thumbnails/
- *           thumb-{page-id}.png
- *         assets/
- *           {uuid}.pdf
+ *   {notebook-id}/
+ *     pages/
+ *       page-{page-id}.json.gz   ← stroke data (gzip JSON, atomic write)
+ *     thumbnails/
+ *       thumb-{page-id}.jpg
+ *     assets/
+ *       {uuid}.pdf               ← imported PDFs
+ *       img-{uuid}.{ext}         ← inserted images
+ *
+ * This module does not import Electron: the data root is injected with
+ * initFileManager(), which keeps it testable under plain Node.
  */
 
-import { app } from 'electron'
-import { join, extname, resolve, relative, isAbsolute } from 'path'
-import {
-  mkdirSync,
-  existsSync,
-  writeFileSync,
-  readFileSync,
-  renameSync,
-  copyFileSync,
-  rmSync,
-} from 'fs'
+import { join, extname, resolve, relative, isAbsolute, sep } from 'path'
+import { mkdirSync, existsSync, readFileSync, copyFileSync, rmSync, renameSync, realpathSync } from 'fs'
 import { randomUUID } from 'crypto'
 import { gzipSync, gunzipSync } from 'zlib'
 import type { StrokeFile } from '../shared/types.js'
+import { atomicWriteFileSync } from './atomic-write.js'
+import { isId, parseStrokeFile } from './validate.js'
 
-// ── Base directory (lazy — only after app is ready) ────────────────────────────
+// ── Data root ──────────────────────────────────────────────────────────────────
 
 let _baseDir: string | null = null
+/** `_baseDir` with symlinks resolved (they differ when userData sits behind a link or junction). */
+let _realBaseDir: string | null = null
+
+/** Set the directory that holds every notebook. Must be called before any other function. */
+export function initFileManager(dataRoot: string): void {
+  mkdirSync(dataRoot, { recursive: true })
+  _baseDir = resolve(dataRoot)
+  _realBaseDir = realpathSync(_baseDir)
+}
 
 function baseDir(): string {
-  if (!_baseDir) {
-    _baseDir = join(app.getPath('userData'), 'data', 'notebooks')
-    mkdirSync(_baseDir, { recursive: true })
-  }
+  if (!_baseDir) throw new Error('File manager not initialised — call initFileManager() first')
   return _baseDir
 }
 
@@ -46,21 +47,44 @@ function baseDir(): string {
 // Notebook/page ids come from the renderer and are interpolated into paths, so
 // reject anything that isn't a plain id (no separators, no "..").
 
-const ID_RE = /^[A-Za-z0-9-]{1,64}$/
-
 function safeId(id: string): string {
-  if (typeof id !== 'string' || !ID_RE.test(id)) throw new Error(`Invalid id: ${String(id)}`)
+  if (!isId(id)) throw new Error(`Invalid id: ${String(id)}`)
   return id
 }
 
-/** True if `filePath` resolves to a location inside the app's notebook data dir. */
-export function isInsideDataDir(filePath: string): boolean {
-  if (typeof filePath !== 'string' || !filePath) return false
-  const rel = relative(baseDir(), resolve(filePath))
-  return !!rel && !rel.startsWith('..') && !isAbsolute(rel)
+function isInside(parent: string, child: string): boolean {
+  const rel = relative(parent, child)
+  return !!rel && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
 }
 
-const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'])
+/**
+ * True if `filePath` points inside the notebook data directory.
+ *
+ * The check is done on the normalised path and, when the file exists, again
+ * on its real path, so neither `..` segments nor a symlink planted inside the
+ * data directory can lead outside of it.
+ */
+export function isInsideDataDir(filePath: unknown): filePath is string {
+  if (typeof filePath !== 'string' || !filePath || filePath.includes('\0')) return false
+  if (!isAbsolute(filePath)) return false
+  const root = baseDir()
+  const realRoot = _realBaseDir ?? root
+  const normalised = resolve(filePath)
+  if (!isInside(root, normalised) && !isInside(realRoot, normalised)) return false
+  if (!existsSync(normalised)) return true
+  try {
+    return isInside(realRoot, realpathSync(normalised))
+  } catch {
+    return false
+  }
+}
+
+export const IMAGE_EXTS: ReadonlySet<string> = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'])
+
+/** Lower-case extension without the dot ('' when there is none). */
+export function fileExt(filePath: string): string {
+  return extname(filePath).slice(1).toLowerCase()
+}
 
 // ── Directory helpers ──────────────────────────────────────────────────────────
 
@@ -75,81 +99,80 @@ export function ensureNotebookDirs(notebookId: string): void {
   mkdirSync(assetsDir(notebookId),     { recursive: true })
 }
 
-// ── Atomic write ───────────────────────────────────────────────────────────────
-//
-// Write to a .tmp file first, then rename() to the target.
-// rename() is atomic on the same filesystem, so a crash mid-write
-// leaves the old file intact.
-
-function atomicWrite(targetPath: string, data: string | Buffer): void {
-  const tmpPath = `${targetPath}.tmp`
-  if (typeof data === 'string') {
-    writeFileSync(tmpPath, data, 'utf8')
-  } else {
-    writeFileSync(tmpPath, data)
-  }
-  renameSync(tmpPath, targetPath)
-}
-
 // ── Stroke data ────────────────────────────────────────────────────────────────
 
-export function saveStrokeData(
-  notebookId: string,
-  pageId: string,
-  file: StrokeFile
-): string {
+export class CorruptStrokeFileError extends Error {
+  constructor(public readonly backupPath: string) {
+    super(`El archivo de la página está dañado y no se pudo leer. Se conservó una copia en ${backupPath}`)
+    this.name = 'CorruptStrokeFileError'
+  }
+}
+
+export function saveStrokeData(notebookId: string, pageId: string, file: StrokeFile): string {
   ensureNotebookDirs(notebookId)
   const filePath = join(pagesDir(notebookId), `page-${safeId(pageId)}.json.gz`)
-  const compressed = gzipSync(Buffer.from(JSON.stringify(file), 'utf8'))
-  atomicWrite(filePath, compressed)
+  atomicWriteFileSync(filePath, gzipSync(Buffer.from(JSON.stringify(file), 'utf8')))
   return filePath
 }
 
+/**
+ * Load a page's strokes. Returns null for a page that was never saved.
+ *
+ * A file that exists but cannot be decoded is moved aside (so the next save
+ * does not destroy whatever is recoverable) and reported with
+ * CorruptStrokeFileError instead of being shown as an empty page.
+ */
 export function loadStrokeData(notebookId: string, pageId: string): StrokeFile | null {
   safeId(pageId)
-  // Try compressed format first
-  const gzPath = join(pagesDir(notebookId), `page-${pageId}.json.gz`)
+  const gzPath   = join(pagesDir(notebookId), `page-${pageId}.json.gz`)
+  const jsonPath = join(pagesDir(notebookId), `page-${pageId}.json`)   // pre-gzip format
+
+  let corrupt: string | null = null
+
   if (existsSync(gzPath)) {
     try {
-      const compressed = readFileSync(gzPath)
-      const json = gunzipSync(compressed).toString('utf8')
-      return JSON.parse(json) as StrokeFile
-    } catch (e) {
-      console.error('[InkNote] Failed to read gzipped stroke file', gzPath, e)
+      const file = parseStrokeFile(gunzipSync(readFileSync(gzPath)).toString('utf8'))
+      if (file) return file
+    } catch {
+      // fall through: treated as corrupt below
     }
+    corrupt = gzPath
   }
-  // Fall back to plain JSON
-  const filePath = join(pagesDir(notebookId), `page-${pageId}.json`)
-  if (!existsSync(filePath)) return null
-  try {
-    return JSON.parse(readFileSync(filePath, 'utf8')) as StrokeFile
-  } catch (e) {
-    console.error('[InkNote] Failed to parse stroke file', filePath, e)
-    return null
+
+  if (existsSync(jsonPath)) {
+    const file = parseStrokeFile(readFileSync(jsonPath, 'utf8'))
+    if (file) return file
+    corrupt ??= jsonPath
   }
+
+  if (!corrupt) return null
+  const backupPath = `${corrupt}.corrupt-${Date.now()}`
+  renameSync(corrupt, backupPath)
+  throw new CorruptStrokeFileError(backupPath)
 }
 
 // ── Thumbnails ─────────────────────────────────────────────────────────────────
 
+/** Save a JPEG thumbnail given as a data URL or bare base64. */
 export function saveThumbnail(notebookId: string, pageId: string, base64: string): string {
   ensureNotebookDirs(notebookId)
   const filePath = join(thumbnailsDir(notebookId), `thumb-${safeId(pageId)}.jpg`)
-  const raw = base64.includes(',') ? base64.split(',')[1] : base64
+  const raw = base64.includes(',') ? base64.slice(base64.indexOf(',') + 1) : base64
   const buffer = Buffer.from(raw, 'base64')
-  atomicWrite(filePath, buffer)
+  // JPEG files start with FF D8 FF
+  if (buffer.length < 3 || buffer[0] !== 0xff || buffer[1] !== 0xd8 || buffer[2] !== 0xff) {
+    throw new Error('Thumbnail is not a JPEG image')
+  }
+  atomicWriteFileSync(filePath, buffer)
   return filePath
-}
-
-export function getThumbnailPath(notebookId: string, pageId: string): string {
-  return join(thumbnailsDir(notebookId), `thumb-${safeId(pageId)}.jpg`)
 }
 
 // ── PDF import ─────────────────────────────────────────────────────────────────
 
+/** Copy a PDF into a notebook's assets folder. Returns the absolute dest path. */
 export function importPDF(notebookId: string, sourcePath: string): string {
   ensureNotebookDirs(notebookId)
-  const filename = `${randomUUID()}.pdf`
-  const destPath = join(assetsDir(notebookId), filename)
+  const destPath = join(assetsDir(notebookId), `${randomUUID()}.pdf`)
   copyFileSync(sourcePath, destPath)
   return destPath
 }
@@ -158,26 +181,25 @@ export function importPDF(notebookId: string, sourcePath: string): string {
 
 /** Copy an image file into a notebook's assets folder. Returns the absolute dest path. */
 export function importImage(notebookId: string, sourcePath: string): string {
+  const ext = fileExt(sourcePath)
+  if (!IMAGE_EXTS.has(ext)) throw new Error(`Unsupported image type: .${ext}`)
   ensureNotebookDirs(notebookId)
-  const rawExt = extname(sourcePath).slice(1).toLowerCase()
-  const ext = IMAGE_EXTS.has(rawExt) ? rawExt : 'png'
-  const filename = `img-${randomUUID()}.${ext}`
-  const destPath = join(assetsDir(notebookId), filename)
+  const destPath = join(assetsDir(notebookId), `img-${randomUUID()}.${ext}`)
   copyFileSync(sourcePath, destPath)
   return destPath
 }
 
-/** Save a raw image buffer (from clipboard) into a notebook's assets folder. */
-export function saveImageFromBuffer(notebookId: string, buffer: Buffer, ext: string): string {
+/** Save a raw image buffer (from the clipboard) into a notebook's assets folder. */
+export function saveImageFromBuffer(notebookId: string, bytes: Uint8Array, ext: string): string {
+  const safeExt = String(ext).toLowerCase()
+  if (!IMAGE_EXTS.has(safeExt)) throw new Error(`Unsupported image type: .${safeExt}`)
   ensureNotebookDirs(notebookId)
-  const safeExt = IMAGE_EXTS.has(String(ext).toLowerCase()) ? String(ext).toLowerCase() : 'png'
-  const filename = `img-${randomUUID()}.${safeExt}`
-  const destPath = join(assetsDir(notebookId), filename)
-  atomicWrite(destPath, buffer)
+  const destPath = join(assetsDir(notebookId), `img-${randomUUID()}.${safeExt}`)
+  atomicWriteFileSync(destPath, bytes)
   return destPath
 }
 
-// ── Page deletion ──────────────────────────────────────────────────────────────
+// ── Deletion ───────────────────────────────────────────────────────────────────
 
 /** Remove a page's stroke data and thumbnail from disk (assets are shared, kept). */
 export function deletePageFiles(notebookId: string, pageId: string): void {
@@ -187,15 +209,9 @@ export function deletePageFiles(notebookId: string, pageId: string): void {
     join(pagesDir(notebookId), `page-${pageId}.json`),
     join(thumbnailsDir(notebookId), `thumb-${pageId}.jpg`),
   ]
-  for (const path of candidates) {
-    if (existsSync(path)) rmSync(path, { force: true })
-  }
+  for (const path of candidates) rmSync(path, { force: true })
 }
 
-// ── Notebook deletion ──────────────────────────────────────────────────────────
-
 export function deleteNotebookFiles(notebookId: string): void {
-  const dir = nbDir(notebookId)
-  if (!existsSync(dir)) return
-  rmSync(dir, { recursive: true, force: true })
+  rmSync(nbDir(notebookId), { recursive: true, force: true })
 }
