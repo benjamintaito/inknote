@@ -4,17 +4,15 @@ import type { PDFDocument, PDFPage } from 'pdf-lib'
 import { renderStroke } from '../Canvas/StrokeRenderer'
 import { renderTemplate } from '../Notebook/PageTemplates'
 import { PDF_RENDER_SCALE } from '../../hooks/usePDFDocument'
+import { annotationCanvasSize, overlayPlacement, pagePixelsToPoints } from './overlayGeometry'
 import { useNotebookStore } from '../../stores/notebookStore'
-
-function ipc<T>(channel: string, data?: unknown): Promise<T> {
-  return window.electronAPI.invoke<T>(channel, data)
-}
+import { ipc, errorMessage } from '../../ipc'
 
 // ── Image embedding ────────────────────────────────────────────────────────────
 
 /** Load a page image from disk (via IPC) into an HTMLImageElement, or null. */
 function loadImage(filePath: string): Promise<HTMLImageElement | null> {
-  return ipc<string | null>(IPC.IMAGE_READ, { filePath }).then((dataUrl) => {
+  return ipc(IPC.IMAGE_READ, { filePath }).then((dataUrl) => {
     if (!dataUrl) return null
     return new Promise<HTMLImageElement | null>((resolve) => {
       const el = new Image()
@@ -58,38 +56,13 @@ async function renderAnnotationPng(
   return new Uint8Array(await blob.arrayBuffer())
 }
 
-// ── PDF page geometry ──────────────────────────────────────────────────────────
-
-/**
- * Overlay an annotation image onto a (possibly rotated) PDF page.
- *
- * Annotations were drawn on the page as pdf.js displays it: crop box, with
- * /Rotate applied. pdf-lib draws in unrotated user space, so the image has
- * to be counter-rotated and anchored at the corner that ends up top-left.
- */
-function displaySize(page: PDFPage): { width: number; height: number; rotation: number } {
-  const box = page.getCropBox()
-  const rotation = ((page.getRotation().angle % 360) + 360) % 360
-  const swap = rotation === 90 || rotation === 270
-  return {
-    width:  swap ? box.height : box.width,
-    height: swap ? box.width  : box.height,
-    rotation,
-  }
-}
+// ── Overlay ────────────────────────────────────────────────────────────────────
 
 async function drawOverlay(doc: PDFDocument, page: PDFPage, png: Uint8Array): Promise<void> {
   const { degrees } = await import('pdf-lib')
   const image = await doc.embedPng(png)
-  const box = page.getCropBox()
-  const { width, height, rotation } = displaySize(page)
-  // Bottom-left corner of the displayed page, expressed in user space
-  const origin =
-    rotation === 90  ? { x: box.x + box.width, y: box.y } :
-    rotation === 180 ? { x: box.x + box.width, y: box.y + box.height } :
-    rotation === 270 ? { x: box.x,             y: box.y + box.height } :
-                       { x: box.x,             y: box.y }
-  page.drawImage(image, { ...origin, width, height, rotate: degrees(rotation) })
+  const { x, y, width, height, rotation } = overlayPlacement(page.getCropBox(), page.getRotation().angle)
+  page.drawImage(image, { x, y, width, height, rotate: degrees(rotation) })
 }
 
 // ── Export ─────────────────────────────────────────────────────────────────────
@@ -118,11 +91,11 @@ export async function exportAnnotatedPDF(
       throw new Error('el cuaderno no tiene páginas.')
     }
 
-    const savePath = await ipc<string | null>(IPC.PDF_EXPORT_DIALOG, { defaultName: `${notebookName}-anotado.pdf` })
+    const savePath = await ipc(IPC.PDF_EXPORT_DIALOG, { defaultName: `${notebookName}-anotado.pdf` })
     if (!savePath) return
 
     // Flush any unsaved strokes so the export reflects what's on screen
-    await useNotebookStore.getState().saveCurrentPage()
+    if (!(await useNotebookStore.getState().saveCurrentPage())) return
 
     const { PDFDocument: PDFDoc } = await import('pdf-lib')
     const outputDoc = await PDFDoc.create()
@@ -131,7 +104,7 @@ export async function exportAnnotatedPDF(
     const loadSource = async (path: string): Promise<PDFDocument> => {
       let doc = sourceDocs.get(path)
       if (!doc) {
-        const bytes = await ipc<Uint8Array>(IPC.PDF_READ_BYTES, { filePath: path })
+        const bytes = await ipc(IPC.PDF_READ_BYTES, { filePath: path })
         doc = await PDFDoc.load(bytes, { ignoreEncryption: true })
         sourceDocs.set(path, doc)
       }
@@ -139,7 +112,7 @@ export async function exportAnnotatedPDF(
     }
 
     for (const page of pages) {
-      const strokeFile = await ipc<StrokeFile | null>(IPC.PAGE_LOAD, { notebookId, pageId: page.id })
+      const strokeFile = await ipc(IPC.PAGE_LOAD, { notebookId, pageId: page.id })
       const strokes = strokeFile?.strokes ?? []
       const images  = strokeFile?.images ?? []
       const hasAnnotations = strokes.length > 0 || images.length > 0
@@ -157,18 +130,13 @@ export async function exportAnnotatedPDF(
         if (!hasAnnotations) continue
 
         // Same canvas size the annotator used (pdf.js viewport at PDF_RENDER_SCALE)
-        const { width, height } = displaySize(copied)
-        const png = await renderAnnotationPng(
-          Math.floor(width * PDF_RENDER_SCALE),
-          Math.floor(height * PDF_RENDER_SCALE),
-          'pdf', strokes, images
-        )
+        const placement = overlayPlacement(copied.getCropBox(), copied.getRotation().angle)
+        const size = annotationCanvasSize(placement.width, placement.height, PDF_RENDER_SCALE)
+        const png = await renderAnnotationPng(size.width, size.height, 'pdf', strokes, images)
         await drawOverlay(outputDoc, copied, png)
       } else {
         // Non-PDF page: stored dimensions are 300 DPI pixels
-        const ptW = Math.round(page.width * 72 / 300)
-        const ptH = Math.round(page.height * 72 / 300)
-        const outputPage = outputDoc.addPage([ptW, ptH])
+        const outputPage = outputDoc.addPage([pagePixelsToPoints(page.width), pagePixelsToPoints(page.height)])
         const png = await renderAnnotationPng(page.width, page.height, page.template, strokes, images)
         await drawOverlay(outputDoc, outputPage, png)
       }
@@ -178,7 +146,7 @@ export async function exportAnnotatedPDF(
     await ipc(IPC.PDF_EXPORT_SAVE, { filePath: savePath, bytes: outputBytes })
   } catch (e) {
     console.error('[InkNote] PDF export failed:', e)
-    const msg = e instanceof Error ? e.message : String(e)
+    const msg = errorMessage(e)
     useNotebookStore.setState({ error: `No se pudo exportar el PDF: ${msg}` })
   } finally {
     exportInProgress = false

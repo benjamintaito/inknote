@@ -36,16 +36,3 @@ export function getWidth(
 
   return baseWidth * Math.min(MAX_FACTOR, Math.max(MIN_FACTOR, factor))
 }
-
-/** Linearly interpolate between two pressure-derived widths. */
-export function lerpWidth(
-  p1: number,
-  p2: number,
-  t: number,
-  baseWidth: number,
-  curve: PressureCurve = 'smooth'
-): number {
-  const w1 = getWidth(p1, baseWidth, curve)
-  const w2 = getWidth(p2, baseWidth, curve)
-  return w1 + (w2 - w1) * t
-}

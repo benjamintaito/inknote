@@ -1,23 +1,22 @@
 /**
  * db.ts — SQLite via sql.js (WebAssembly, no native compilation required).
  *
- * sql.js keeps the database in memory and persists it to disk manually.
- * We write after every mutation using atomic write (tmp → rename) to
- * avoid corruption on crash.
+ * sql.js keeps the whole database in memory; nothing reaches the disk until
+ * the file is exported. Every mutation (or batch of mutations) is therefore
+ * followed by persist(), which writes the export to a temp file, fsyncs it
+ * and renames it over the database file, so a crash never leaves a truncated
+ * database behind.
+ *
+ * The module has no Electron imports: the database path and the location of
+ * the sql.js WASM binary are passed to initDb(), so it runs under plain Node
+ * in the tests.
  */
 
-import { app } from 'electron'
-import { join, dirname } from 'path'
-import { mkdirSync, existsSync, readFileSync, writeFileSync, renameSync } from 'fs'
-import { createRequire } from 'module'
-import type { Database, SqlValue } from 'sql.js'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync } from 'fs'
+import { dirname } from 'path'
+import type { Database, SqlJsStatic, SqlValue } from 'sql.js'
 import type { FolderMeta, NotebookMeta, PageMeta, PageTemplate, SearchResult } from '../shared/types.js'
-
-// ── sql.js WASM location ───────────────────────────────────────────────────────
-// createRequire lets us resolve CommonJS packages from an ESM context.
-
-const _require = createRequire(import.meta.url)
-const sqlJsDist = dirname(_require.resolve('sql.js'))
+import { atomicWriteFileSync } from './atomic-write.js'
 
 // ── Internal state ─────────────────────────────────────────────────────────────
 
@@ -36,20 +35,25 @@ function assertDb(): Database {
 /** SELECT → array of row objects */
 function all(sql: string, params: SqlValue[] = []): Row[] {
   const stmt = assertDb().prepare(sql)
-  stmt.bind(params)
-  const rows: Row[] = []
-  while (stmt.step()) rows.push(stmt.getAsObject() as Row)
-  stmt.free()
-  return rows
+  try {
+    stmt.bind(params)
+    const rows: Row[] = []
+    while (stmt.step()) rows.push(stmt.getAsObject() as Row)
+    return rows
+  } finally {
+    stmt.free()
+  }
 }
 
 /** SELECT → first row or null */
 function one(sql: string, params: SqlValue[] = []): Row | null {
   const stmt = assertDb().prepare(sql)
-  stmt.bind(params)
-  const row = stmt.step() ? (stmt.getAsObject() as Row) : null
-  stmt.free()
-  return row
+  try {
+    stmt.bind(params)
+    return stmt.step() ? (stmt.getAsObject() as Row) : null
+  } finally {
+    stmt.free()
+  }
 }
 
 /** INSERT / UPDATE / DELETE (persisted immediately unless inside batch()) */
@@ -91,9 +95,12 @@ export function batch<T>(fn: () => T): T {
 
 function persist(): void {
   if (!db || !dbPath) return
-  const tmp = `${dbPath}.tmp`
-  writeFileSync(tmp, Buffer.from(db.export()))
-  renameSync(tmp, dbPath)
+  const bytes = db.export()
+  // sql.js closes and reopens the connection inside export(), which resets
+  // per-connection pragmas. Without this, foreign keys (and ON DELETE CASCADE)
+  // silently stop being enforced after the first save.
+  db.run('PRAGMA foreign_keys = ON')
+  atomicWriteFileSync(dbPath, bytes)
 }
 
 // ── Schema ─────────────────────────────────────────────────────────────────────
@@ -160,40 +167,86 @@ function runMigrations(): void {
 
 // ── Lifecycle ──────────────────────────────────────────────────────────────────
 
-export async function initDb(): Promise<void> {
+export interface InitDbOptions {
+  /** Absolute path of the database file. */
+  dbPath: string
+  /** Resolves the path of a sql.js asset (`sql-wasm.wasm`). Omit to use sql.js' default lookup. */
+  locateFile?: (file: string) => string
+}
+
+/** Open a database image and make sure it is a readable SQLite file. */
+function openDatabase(SQL: SqlJsStatic, bytes: Uint8Array): Database {
+  const candidate = new SQL.Database(bytes)
+  try {
+    // Throws "file is not a database" / "malformed" on a damaged image
+    const res = candidate.exec('PRAGMA quick_check')
+    const verdict = res[0]?.values[0]?.[0]
+    if (verdict !== 'ok') throw new Error(`integrity check failed: ${String(verdict)}`)
+    return candidate
+  } catch (e) {
+    candidate.close()
+    throw e
+  }
+}
+
+/**
+ * Load (or create) the database.
+ *
+ * Recovery: after every successful load the file is copied to `<db>.bak`. If
+ * the main file is unreadable on a later start, it is moved aside as
+ * `<db>.corrupt-<timestamp>` and the backup is used instead. If neither can
+ * be read, initDb throws rather than silently starting from an empty database
+ * (the notebook files are still on disk and would look orphaned).
+ */
+export async function initDb(options: InitDbOptions): Promise<void> {
   const { default: initSqlJs } = await import('sql.js')
+  const SQL = await initSqlJs(options.locateFile ? { locateFile: options.locateFile } : undefined)
 
-  // Locate the WASM binary — in packaged app it lives in resources/
-  const SQL = await initSqlJs({
-    locateFile: (file: string) =>
-      app.isPackaged
-        ? join(process.resourcesPath, file)
-        : join(sqlJsDist, file),
-  })
-
-  const userDataPath = app.getPath('userData')
-  mkdirSync(userDataPath, { recursive: true })
-  dbPath = join(userDataPath, 'inknote.db')
+  dbPath = options.dbPath
+  mkdirSync(dirname(dbPath), { recursive: true })
+  const backupPath = `${dbPath}.bak`
 
   if (existsSync(dbPath)) {
-    db = new SQL.Database(readFileSync(dbPath))
-    console.log('[InkNote] Database loaded from', dbPath)
+    try {
+      db = openDatabase(SQL, readFileSync(dbPath))
+    } catch (mainError) {
+      console.error('[InkNote] Database file is unreadable:', mainError)
+      const corruptPath = `${dbPath}.corrupt-${Date.now()}`
+      renameSync(dbPath, corruptPath)
+      if (!existsSync(backupPath)) {
+        throw new Error(`La base de datos está dañada y no hay copia de respaldo. El archivo dañado se conservó en ${corruptPath}`, { cause: mainError })
+      }
+      try {
+        db = openDatabase(SQL, readFileSync(backupPath))
+      } catch (backupError) {
+        throw new Error(`La base de datos y su copia de respaldo están dañadas. El archivo dañado se conservó en ${corruptPath}`, { cause: backupError })
+      }
+      console.warn('[InkNote] Restored the database from', backupPath)
+    }
+  } else if (existsSync(backupPath)) {
+    // The main file vanished (interrupted rename, manual deletion): use the backup
+    db = openDatabase(SQL, readFileSync(backupPath))
   } else {
     db = new SQL.Database()
-    console.log('[InkNote] New database created at', dbPath)
   }
 
   db.run('PRAGMA foreign_keys = ON')
+  batchDepth = 0
   exec(SCHEMA)
   runMigrations()
-  persist() // write schema immediately
+  persist()
+  // The file on disk is now known to be good: keep it as the recovery copy
+  copyFileSync(dbPath, backupPath)
 }
 
 export function closeDb(): void {
   if (!db) return
-  persist()
-  db.close()
-  db = null
+  try {
+    persist()
+  } finally {
+    db.close()
+    db = null
+  }
 }
 
 // ── Row ↔ Meta helpers ─────────────────────────────────────────────────────────
@@ -294,11 +347,6 @@ export function getNotebooks(): NotebookMeta[] {
   return all('SELECT * FROM notebooks ORDER BY created_at DESC').map(toNb)
 }
 
-export function getNotebookById(id: string): NotebookMeta | null {
-  const r = one('SELECT * FROM notebooks WHERE id = ?', [id])
-  return r ? toNb(r) : null
-}
-
 export function updateNotebook(
   id: string,
   data: Partial<Pick<NotebookMeta, 'name' | 'subject' | 'color' | 'folderId'>>
@@ -317,7 +365,20 @@ export function updateNotebook(
 }
 
 export function deleteNotebook(id: string): void {
-  run('DELETE FROM notebooks WHERE id = ?', [id])
+  // Pages are also removed by ON DELETE CASCADE; the explicit delete keeps
+  // this correct even on a connection where foreign keys are off.
+  batch(() => {
+    run('DELETE FROM pages WHERE notebook_id = ?', [id])
+    run('DELETE FROM notebooks WHERE id = ?', [id])
+  })
+}
+
+export function notebookExists(id: string): boolean {
+  return one('SELECT 1 AS x FROM notebooks WHERE id = ?', [id]) !== null
+}
+
+export function folderExists(id: string): boolean {
+  return one('SELECT 1 AS x FROM folders WHERE id = ?', [id]) !== null
 }
 
 export function moveNotebookToFolder(notebookId: string, folderId: string | null): void {
@@ -359,9 +420,11 @@ export function createPage(data: {
   }
 }
 
-export function pageExists(id: string): boolean {
-  return one('SELECT 1 AS x FROM pages WHERE id = ?', [id]) !== null
+/** True if the page exists and belongs to the given notebook. */
+export function pageExists(id: string, notebookId: string): boolean {
+  return one('SELECT 1 AS x FROM pages WHERE id = ? AND notebook_id = ?', [id, notebookId]) !== null
 }
+
 
 export function getPages(notebookId: string): PageMeta[] {
   return all(

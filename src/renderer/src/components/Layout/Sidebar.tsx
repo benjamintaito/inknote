@@ -10,11 +10,12 @@ import NotebookManager, { type NotebookCreateData } from '../Notebook/NotebookMa
 import { useFileImage } from '../../hooks/useFileImage'
 import type { FolderMeta, NotebookMeta, PageMeta, PageTemplate, SearchResult } from '@shared/types'
 import { IPC } from '@shared/types'
+import { ipc, errorMessage } from '../../ipc'
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
 
 function reportError(e: unknown) {
-  useNotebookStore.setState({ error: e instanceof Error ? e.message : String(e) })
+  useNotebookStore.setState({ error: errorMessage(e) })
 }
 
 const FOLDER_COLORS = [
@@ -479,14 +480,12 @@ export default function Sidebar() {
   useEffect(() => () => { if (searchDebounce.current) clearTimeout(searchDebounce.current) }, [])
 
   // Keep active notebook and its folder expanded
+  const activeId = activeNotebook?.id
+  const activeFolderId = activeNotebook?.folderId
   useEffect(() => {
-    if (activeNotebook) {
-      setExpandedNotebookIds((prev) => new Set([...prev, activeNotebook.id]))
-      if (activeNotebook.folderId) {
-        setExpandedFolderIds((prev) => new Set([...prev, activeNotebook.folderId!]))
-      }
-    }
-  }, [activeNotebook?.id, activeNotebook?.folderId])
+    if (activeId) setExpandedNotebookIds((prev) => new Set([...prev, activeId]))
+    if (activeFolderId) setExpandedFolderIds((prev) => new Set([...prev, activeFolderId]))
+  }, [activeId, activeFolderId])
 
   useEffect(() => {
     const handler = () => setShowManager(true)
@@ -495,10 +494,10 @@ export default function Sidebar() {
   }, [])
 
   const toggleFolder   = useCallback((id: string) => {
-    setExpandedFolderIds((p) => { const n = new Set(p); n.has(id) ? n.delete(id) : n.add(id); return n })
+    setExpandedFolderIds((p) => { const n = new Set(p); if (!n.delete(id)) n.add(id); return n })
   }, [])
   const toggleNotebook = useCallback((id: string) => {
-    setExpandedNotebookIds((p) => { const n = new Set(p); n.has(id) ? n.delete(id) : n.add(id); return n })
+    setExpandedNotebookIds((p) => { const n = new Set(p); if (!n.delete(id)) n.add(id); return n })
   }, [])
 
   const handleCreate = async (data: NotebookCreateData) => {
@@ -507,12 +506,20 @@ export default function Sidebar() {
       color: data.color, folderId: data.folderId ?? null,
     })
     await selectNotebook(nb.id)
+    // selectNotebook backs out if the current page could not be saved
+    if (useNotebookStore.getState().activeNotebook?.id !== nb.id) return
     await createPage(data.defaultTemplate)
   }
 
   const handleNewPage = (notebookId: string, template?: PageTemplate) => {
     if (activeNotebook?.id !== notebookId) {
-      void selectNotebook(notebookId).then(() => createPage(template)).catch(reportError)
+      void selectNotebook(notebookId)
+        .then(() => {
+          // selectNotebook backs out if the current page could not be saved
+          if (useNotebookStore.getState().activeNotebook?.id !== notebookId) return
+          return createPage(template)
+        })
+        .catch(reportError)
     } else {
       void createPage(template).catch(reportError)
     }
@@ -542,14 +549,14 @@ export default function Sidebar() {
   }
 
   const handleImportPDF = async () => {
-    const filePath = await window.electronAPI.invoke<string | null>(IPC.PDF_OPEN_DIALOG)
+    const filePath = await ipc(IPC.PDF_OPEN_DIALOG)
     if (!filePath) return
     const filename = filePath.split(/[\\/]/).pop() ?? 'PDF'
     const name = filename.replace(/\.pdf$/i, '')
     try {
       await importPDFFull(filePath, name)
     } catch (e) {
-      reportError(`No se pudo importar el PDF: ${e instanceof Error ? e.message : String(e)}`)
+      reportError(`No se pudo importar el PDF: ${errorMessage(e)}`)
     }
   }
 

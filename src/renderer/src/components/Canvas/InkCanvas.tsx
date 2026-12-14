@@ -1,10 +1,13 @@
-import { useRef, useEffect, useCallback, RefObject } from 'react'
+import { useRef, useEffect, useCallback, type RefObject } from 'react'
+import { errorMessage } from '../../ipc'
 import type { Viewport, PageImage } from '@shared/types'
-import { IPC } from '@shared/types'
 import type { InkToolSettings } from '../../hooks/useInkCanvas'
 import { useInkCanvas } from '../../hooks/useInkCanvas'
+import { useImageInsertion } from '../../hooks/useImageInsertion'
+import { useSpacePan } from '../../hooks/useSpacePan'
 import { DEFAULT_TOOL_SETTINGS } from './toolDefaults'
 import { TouchGestureHandler } from './TouchGestureHandler'
+import { clampScale, fitToContainer, viewportTransform, zoomAtPoint } from './viewport'
 import { useNotebookStore } from '../../stores/notebookStore'
 import { exportAnnotatedPDF } from '../PDF/pdfExport'
 import ImageSelectionOverlay from './ImageSelectionOverlay'
@@ -19,14 +22,9 @@ function generateThumbnail(canvas: HTMLCanvasElement): string {
   return offscreen.toDataURL('image/jpeg', 0.75)
 }
 
+// Non-PDF pages are A4 at 300 DPI
 const PAGE_W = 2480
 const PAGE_H = 3508
-const MIN_SCALE = 0.05
-const MAX_SCALE = 8
-
-function clampScale(s: number) {
-  return Math.min(MAX_SCALE, Math.max(MIN_SCALE, s))
-}
 
 export interface InkCanvasProps {
   toolSettingsRef?: RefObject<InkToolSettings>
@@ -40,12 +38,8 @@ export default function InkCanvas({ toolSettingsRef }: InkCanvasProps) {
   const internalToolRef = useRef<InkToolSettings>(DEFAULT_TOOL_SETTINGS)
   const activeToolRef   = toolSettingsRef ?? internalToolRef
 
-  // Space+drag pan state
-  const isSpaceDownRef = useRef(false)
-  const spacePanRef = useRef<{ startX: number; startY: number; startOffX: number; startOffY: number } | null>(null)
-
   const {
-    undo, redo, clearCanvas, isDrawingRef,
+    undo, redo, clearCanvas, isDrawingRef, palm,
     loadPageData, addImageToPage, updateImageInPage, removeImageFromPage,
   } = useInkCanvas(
     containerRef,
@@ -55,25 +49,31 @@ export default function InkCanvas({ toolSettingsRef }: InkCanvasProps) {
     activeToolRef
   )
 
-  const prevPageRef    = useRef<{ id: string; notebookId: string } | null>(null)
+  const prevPageRef     = useRef<{ id: string; notebookId: string; hadThumbnail: boolean } | null>(null)
   const loadedPageIdRef = useRef<string | null>(null)
+  const pageTouchedRef  = useRef(false)   // current page was edited since it was loaded
 
   useEffect(() => {
     function handleState(state: ReturnType<typeof useNotebookStore.getState>) {
       const page = state.activePage
+      if (state.isDirty) pageTouchedRef.current = true
 
       // Page switched: snapshot the outgoing page's canvas as its thumbnail
+      // (only if it changed or never had one — flipping pages must not write files)
       if (page?.id !== prevPageRef.current?.id) {
         const prev = prevPageRef.current
-        if (prev && backgroundRef.current) {
+        if (prev && backgroundRef.current && (pageTouchedRef.current || !prev.hadThumbnail)) {
           const thumbnail = generateThumbnail(backgroundRef.current)
           void useNotebookStore.getState().saveThumbnail(thumbnail, {
             notebookId: prev.notebookId,
             pageId:     prev.id,
           })
         }
-        prevPageRef.current = page ? { id: page.id, notebookId: page.notebookId } : null
+        prevPageRef.current = page
+          ? { id: page.id, notebookId: page.notebookId, hadThumbnail: page.thumbnailPath !== null }
+          : null
         loadedPageIdRef.current = null
+        pageTouchedRef.current = false
         // Blank the canvas right away so the outgoing page's content can't be
         // edited (or saved) as if it belonged to the incoming page
         loadPageData([], [], page?.template ?? 'blank')
@@ -93,7 +93,7 @@ export default function InkCanvas({ toolSettingsRef }: InkCanvasProps) {
 
   const applyTransform = useCallback(() => {
     const vp = viewportRef.current
-    const t = `translate(${vp.offsetX}px, ${vp.offsetY}px) scale(${vp.scale})`
+    const t = viewportTransform(vp)
     if (backgroundRef.current) backgroundRef.current.style.transform = t
     if (overlayRef.current)    overlayRef.current.style.transform    = t
     window.dispatchEvent(new CustomEvent('ink:zoom',     { detail: vp.scale }))
@@ -102,14 +102,7 @@ export default function InkCanvas({ toolSettingsRef }: InkCanvasProps) {
 
   const zoomAt = useCallback(
     (screenX: number, screenY: number, factor: number) => {
-      const vp = viewportRef.current
-      const newScale = clampScale(vp.scale * factor)
-      const ratio = newScale / vp.scale
-      viewportRef.current = {
-        scale:   newScale,
-        offsetX: screenX - ratio * (screenX - vp.offsetX),
-        offsetY: screenY - ratio * (screenY - vp.offsetY),
-      }
+      viewportRef.current = zoomAtPoint(viewportRef.current, screenX, screenY, factor)
       applyTransform()
     },
     [applyTransform]
@@ -125,73 +118,13 @@ export default function InkCanvas({ toolSettingsRef }: InkCanvasProps) {
     const ctx = bg.getContext('2d')
     if (ctx) { ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, PAGE_W, PAGE_H) }
     const { width, height } = container.getBoundingClientRect()
-    const scale = clampScale(Math.min(width / PAGE_W, height / PAGE_H) * 0.92)
-    viewportRef.current = {
-      scale,
-      offsetX: (width - PAGE_W * scale) / 2,
-      offsetY: (height - PAGE_H * scale) / 2,
-    }
+    viewportRef.current = fitToContainer(width, height, PAGE_W, PAGE_H)
     applyTransform()
   }, [applyTransform])
 
-  // ── Clipboard paste — images ──────────────────────────────────────────────────
+  // ── Image insertion (toolbar button + clipboard paste) ────────────────────────
 
-  useEffect(() => {
-    const onPaste = async (e: ClipboardEvent) => {
-      const items = e.clipboardData?.items
-      if (!items) return
-      for (const item of Array.from(items)) {
-        if (!item.type.startsWith('image/')) continue
-        e.preventDefault()
-        const blob = item.getAsFile()
-        if (!blob) continue
-        const { activeNotebook } = useNotebookStore.getState()
-        if (!activeNotebook) return
-
-        const ext = item.type === 'image/jpeg' ? 'jpg'
-                  : item.type === 'image/gif'  ? 'gif'
-                  : item.type === 'image/webp' ? 'webp'
-                  : 'png'
-
-        const bytes = new Uint8Array(await blob.arrayBuffer())
-        const result = await window.electronAPI.invoke<{ filePath: string }>(
-          IPC.IMAGE_PASTE, { notebookId: activeNotebook.id, bytes, ext }
-        )
-        if (result?.filePath) {
-          // Center on the current viewport
-          const container = containerRef.current
-          const vp = viewportRef.current
-          const cx = container ? (container.clientWidth  / 2 - vp.offsetX) / vp.scale : 1240
-          const cy = container ? (container.clientHeight / 2 - vp.offsetY) / vp.scale : 1754
-          await addImageToPage(result.filePath, cx, cy)
-        }
-        break
-      }
-    }
-    document.addEventListener('paste', onPaste)
-    return () => document.removeEventListener('paste', onPaste)
-  }, [addImageToPage, containerRef, viewportRef])
-
-  // ── Image import from file (triggered by Toolbar) ─────────────────────────────
-
-  useEffect(() => {
-    const handler = async () => {
-      const { activeNotebook } = useNotebookStore.getState()
-      if (!activeNotebook) return
-      const result = await window.electronAPI.invoke<{ filePath: string } | null>(
-        IPC.IMAGE_IMPORT, { notebookId: activeNotebook.id }
-      )
-      if (result?.filePath) {
-        const container = containerRef.current
-        const vp = viewportRef.current
-        const cx = container ? (container.clientWidth  / 2 - vp.offsetX) / vp.scale : 1240
-        const cy = container ? (container.clientHeight / 2 - vp.offsetY) / vp.scale : 1754
-        await addImageToPage(result.filePath, cx, cy)
-      }
-    }
-    window.addEventListener('ink:import-image', handler as EventListener)
-    return () => window.removeEventListener('ink:import-image', handler as EventListener)
-  }, [addImageToPage, containerRef, viewportRef])
+  useImageInsertion(containerRef, viewportRef, addImageToPage)
 
   // ── Wheel zoom/pan ────────────────────────────────────────────────────────────
 
@@ -225,89 +158,17 @@ export default function InkCanvas({ toolSettingsRef }: InkCanvasProps) {
       setViewport:       (vp) => { viewportRef.current = vp },
       onViewportChange:  applyTransform,
       clampScale,
-      isPenActive:       () => isDrawingRef.current !== null,
+      isPenActive:       () => palm.penDown || isDrawingRef.current !== null,
+      shouldProcessTouch: (e) => palm.shouldProcess(e),
       inertiaDecay:      0.93,
       inertiaThreshold:  0.4,
     })
     return () => handler.dispose()
-  }, [applyTransform, isDrawingRef])
+  }, [applyTransform, isDrawingRef, palm])
 
-  // ── Space key handling (cursor changes) ───────────────────────────────────────
+  // ── Space + drag pan ──────────────────────────────────────────────────────────
 
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const t = e.target as HTMLElement
-      if (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable) return
-      if (e.code === 'Space' && !e.repeat) {
-        isSpaceDownRef.current = true
-        if (containerRef.current) containerRef.current.style.cursor = 'grab'
-      }
-    }
-    const onKeyUp = (e: KeyboardEvent) => {
-      if (e.code === 'Space') {
-        isSpaceDownRef.current = false
-        spacePanRef.current = null
-        if (containerRef.current) containerRef.current.style.cursor = 'none'
-      }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    window.addEventListener('keyup', onKeyUp)
-    return () => {
-      window.removeEventListener('keydown', onKeyDown)
-      window.removeEventListener('keyup', onKeyUp)
-    }
-  }, [])
-
-  // ── Space+drag pointer capture (capture phase) ────────────────────────────────
-
-  useEffect(() => {
-    const container = containerRef.current
-    if (!container) return
-
-    const onPointerDown = (e: PointerEvent) => {
-      if (!isSpaceDownRef.current) return
-      e.stopImmediatePropagation()
-      spacePanRef.current = {
-        startX:    e.clientX,
-        startY:    e.clientY,
-        startOffX: viewportRef.current.offsetX,
-        startOffY: viewportRef.current.offsetY,
-      }
-      container.setPointerCapture(e.pointerId)
-      container.style.cursor = 'grabbing'
-    }
-
-    const onPointerMove = (e: PointerEvent) => {
-      if (!spacePanRef.current) return
-      e.stopImmediatePropagation()
-      const { startX, startY, startOffX, startOffY } = spacePanRef.current
-      viewportRef.current = {
-        ...viewportRef.current,
-        offsetX: startOffX + (e.clientX - startX),
-        offsetY: startOffY + (e.clientY - startY),
-      }
-      applyTransform()
-    }
-
-    const onPointerUp = (e: PointerEvent) => {
-      if (!spacePanRef.current) return
-      e.stopImmediatePropagation()
-      spacePanRef.current = null
-      container.style.cursor = isSpaceDownRef.current ? 'grab' : 'none'
-    }
-
-    container.addEventListener('pointerdown',   onPointerDown, { capture: true })
-    container.addEventListener('pointermove',   onPointerMove, { capture: true })
-    container.addEventListener('pointerup',     onPointerUp,   { capture: true })
-    container.addEventListener('pointercancel', onPointerUp,   { capture: true })
-
-    return () => {
-      container.removeEventListener('pointerdown',   onPointerDown, { capture: true })
-      container.removeEventListener('pointermove',   onPointerMove, { capture: true })
-      container.removeEventListener('pointerup',     onPointerUp,   { capture: true })
-      container.removeEventListener('pointercancel', onPointerUp,   { capture: true })
-    }
-  }, [applyTransform])
+  useSpacePan(containerRef, viewportRef, applyTransform, 'none')
 
   // ── ink:action event handler ──────────────────────────────────────────────────
 
@@ -329,12 +190,7 @@ export default function InkCanvas({ toolSettingsRef }: InkCanvasProps) {
         case 'zoom-reset': {
           if (!container) break
           const { width, height } = container.getBoundingClientRect()
-          const scale = clampScale(Math.min(width / PAGE_W, height / PAGE_H) * 0.92)
-          viewportRef.current = {
-            scale,
-            offsetX: (width - PAGE_W * scale) / 2,
-            offsetY: (height - PAGE_H * scale) / 2,
-          }
+          viewportRef.current = fitToContainer(width, height, PAGE_W, PAGE_H)
           applyTransform()
           break
         }
@@ -351,9 +207,10 @@ export default function InkCanvas({ toolSettingsRef }: InkCanvasProps) {
 
   // ── Duplicate image helper (passed to overlay context menu) ──────────────────
 
-  const onAddDuplicateImage = useCallback(async (src: PageImage) => {
+  const onAddDuplicateImage = useCallback((src: PageImage) => {
     // Re-add with a new ID, offset by 20px
-    await addImageToPage(src.src, src.x + src.width / 2 + 20, src.y + src.height / 2 + 20)
+    addImageToPage(src.src, src.x + src.width / 2 + 20, src.y + src.height / 2 + 20)
+      .catch((e: unknown) => useNotebookStore.setState({ error: errorMessage(e) }))
   }, [addImageToPage])
 
   return (

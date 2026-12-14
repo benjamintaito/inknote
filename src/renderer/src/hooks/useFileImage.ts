@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react'
 import { IPC } from '@shared/types'
+import { ipc } from '../ipc'
 
 /**
  * Load an image file from disk as a data URL via IPC.
@@ -17,8 +18,7 @@ export function useFileImage(filePath: string | null, version?: string): string 
       setDataUrl(null)
       return
     }
-    window.electronAPI
-      .invoke<string | null>(IPC.IMAGE_READ, { filePath })
+    ipc(IPC.IMAGE_READ, { filePath })
       .then((url) => { if (!cancelled) setDataUrl(url) })
       .catch(() => { if (!cancelled) setDataUrl(null) })
     return () => { cancelled = true }

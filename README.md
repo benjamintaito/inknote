@@ -1,207 +1,226 @@
 # InkNote
 
-> A digital ink note-taking app for Windows pen/touch devices, built with Electron.
-
-[![TypeScript](https://img.shields.io/badge/TypeScript-5.5-3178c6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
-[![Electron](https://img.shields.io/badge/Electron-31-47848F?logo=electron&logoColor=white)](https://www.electronjs.org/)
-[![React](https://img.shields.io/badge/React-18.3-61dafb?logo=react&logoColor=black)](https://react.dev/)
+[![CI](https://github.com/benjamintaito/inknote/actions/workflows/ci.yml/badge.svg)](https://github.com/benjamintaito/inknote/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-Pressure-sensitive ink rendering, PDF annotation, on-device OCR, and a full notebook/folder system — everything stored locally.
+InkNote is a handwriting note app for Windows laptops and tablets with a pen. You write on A4 pages or on top of an imported PDF, organise pages into notebooks and folders, and everything is stored on your own disk. It is an Electron app written in TypeScript and React.
 
----
+I built it for my own university notes on an HP Spectre x360. It works with any stylus that reports through the browser Pointer Events API, and with a mouse.
+
+The interface is in Spanish.
 
 ## Features
 
-- **Ink rendering** — pressure-sensitive pen input with 5 brush types (pen, pencil, fountain, highlighter, watercolor) plus stroke/area eraser, Catmull-Rom stroke smoothing, and predictive ink for low latency
-- **Palm rejection** — contact-area filters + cooldown window after pen liftoff
-- **PDF workflow** — import any PDF as a notebook, annotate it with ink and images, export back to PDF
-- **Images** — insert from file or paste from clipboard; move, resize, rotate, reorder, lock, and set opacity with the select tool
-- **OCR** — Tesseract.js v7 (Spanish + English) recognizes handwriting on-device and indexes it for full-text search across notebooks
-- **Auto-save** — 3 s debounce after stroke changes; strokes stored as gzipped JSON
-- **Notebook system** — folders → notebooks → pages, with color-coding, categories, templates, and thumbnails
-- **Page templates** — blank, lined, dotted, grid (A4 @ 300 DPI: 2480×3508 px), plus PDF pages
-- **Touch gestures** — two-finger pan and pinch-zoom with inertia; Space+drag pan with the mouse
-- **Dark mode** — persisted across sessions, along with tool preferences
+**Writing**
 
-### Keyboard shortcuts
+- Five ink tools: ballpoint pen, pencil, fountain pen, highlighter and watercolor brush. Width follows pen pressure.
+- Eraser with two modes: remove whole strokes, or cut out only the part you rub. The eraser button on the back of a pen works without switching tools.
+- Straight-line mode, with `Shift` to snap to 45° steps.
+- Eight colors and four widths. Tool settings are remembered between sessions.
+- Undo and redo (50 steps) for strokes, erasing, clearing the page and image edits.
+- Palm rejection: finger and palm contacts are ignored while the pen is down and for half a second after it lifts.
+
+**Pages and notebooks**
+
+- Folders, notebooks and pages, with a color and an optional category per notebook.
+- Page templates: blank, lined, dotted and grid. Pages are A4 at 300 DPI (2480×3508 px).
+- Page thumbnails in a strip under the canvas.
+- Autosave three seconds after the last change, with a retry if the save fails, and a final save when the window closes.
+
+**PDF**
+
+- Import a PDF as a notebook, one page per PDF page, and write on it.
+- Export a notebook back to PDF. On PDF notebooks the original pages are kept as they are (text stays selectable) and the ink is added on top.
+
+**Images**
+
+- Insert an image from a file or paste one from the clipboard.
+- Move, resize, rotate, change opacity, lock, and bring to front or send to back.
+
+**Text recognition and search**
+
+- OCR of the ink on the current page with Tesseract, in Spanish and English, running on the device.
+- The recognised text is saved, and the search box in the sidebar finds pages by it.
+
+**Navigation**
+
+- Two-finger pan and pinch zoom on touch screens, `Ctrl` + wheel zoom, `Space` + drag to pan.
+- Light and dark theme.
+
+## Keyboard shortcuts
 
 | Shortcut | Action |
 |---|---|
-| `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` | Undo / redo |
-| `Ctrl+S` | Save current page |
-| `Ctrl+E` | Export annotated PDF |
+| `Ctrl+Z` | Undo |
+| `Ctrl+Shift+Z` or `Ctrl+Y` | Redo |
+| `Ctrl+S` | Save the current page now |
+| `Ctrl+E` | Export the notebook as PDF |
 | `Ctrl+N` | New notebook |
-| `P` / `E` / `H` / `V` | Pen / eraser / highlighter / select |
-| `L` | Toggle straight-line mode (`Shift` snaps to 45°) |
-| `Ctrl+scroll` | Zoom · `Space+drag` pan |
+| `P` | Pen |
+| `E` | Eraser |
+| `H` | Highlighter |
+| `V` | Select (images) |
+| `L` | Toggle straight-line mode |
+| `Esc` | Back to the pen |
+| `Shift` while drawing a line | Snap to 45° |
+| `Space` + drag | Pan |
+| `Ctrl` + wheel | Zoom |
+| `Delete` or `Backspace` | Remove the selected image |
 
----
+With an image selected, `Shift` while rotating snaps to 15° and `Shift` while resizing frees the aspect ratio.
 
-## Tech Stack
+## Requirements
 
-| Layer | Tech | Notes |
-|---|---|---|
-| Framework | Electron 31 | Main + renderer process isolation, `contextIsolation` on |
-| UI | React 18.3 + TypeScript 5.5 | Strict mode enabled |
-| Styling | Tailwind CSS 3.4 | CSS variables for light/dark theming |
-| State | Zustand 4.5 | 3 stores: app, tool, notebook |
-| Database | sql.js 1.14 (SQLite/WASM) | Atomically persisted to disk, no native compilation |
-| PDF render | pdfjs-dist 3.11 | 5-page LRU cache |
-| PDF write | pdf-lib 1.17 | Export + annotation |
-| OCR | tesseract.js 7.0 | Singleton worker, runs on-device |
-| Build | electron-vite 2.3 + Vite 5 | ESM main, CJS preload |
-| Packaging | electron-builder 24 | NSIS installer for Windows |
+- To use the app: Windows 10 or 11, 64-bit. A pen is optional.
+- To build it: Node.js 20.19 or newer and npm.
 
----
+There is no published installer yet. See "Building the installer" below.
 
-## Architecture
-
-```
-src/
-├── main/                      # Node.js process (Electron main)
-│   ├── index.ts               # App lifecycle, window creation
-│   ├── db.ts                  # SQLite via sql.js — schema, queries, migrations
-│   ├── ipc-handlers.ts        # ~30 IPC channels registered here
-│   ├── file-manager.ts        # Reads/writes gzip stroke data, thumbnails, assets
-│   └── pdf-export.ts          # Save dialogs + PDF byte I/O
-│
-├── preload/
-│   └── index.ts               # contextBridge → window.electronAPI
-│
-├── renderer/src/              # React app (sandboxed renderer process)
-│   ├── App.tsx
-│   ├── stores/
-│   │   ├── notebookStore.ts   # Main data store — async IPC actions, auto-save
-│   │   ├── toolStore.ts       # Active tool, color, width, zoom (persisted)
-│   │   └── appStore.ts        # Sidebar open/close, dark mode (persisted)
-│   ├── components/
-│   │   ├── Canvas/            # Ink rendering pipeline
-│   │   │   ├── InkCanvas.tsx
-│   │   │   ├── PenInputHandler.ts
-│   │   │   ├── PressureEngine.ts
-│   │   │   ├── StrokeRenderer.ts
-│   │   │   ├── StrokeSmoothing.ts
-│   │   │   ├── PredictiveInk.ts
-│   │   │   ├── PalmRejection.ts
-│   │   │   ├── TouchGestureHandler.ts
-│   │   │   └── ImageSelectionOverlay.tsx
-│   │   ├── PDF/               # PDF annotation + export
-│   │   ├── Layout/            # Toolbar, Sidebar, PageNavigator
-│   │   ├── Notebook/          # NotebookManager, PageTemplates
-│   │   └── OcrPanel.tsx       # OCR progress + results panel
-│   ├── hooks/
-│   │   ├── useInkCanvas.ts    # Canvas state + eraser logic
-│   │   ├── usePDFDocument.ts  # PDF.js loading + page caching
-│   │   ├── useUndoRedo.ts     # 50-item history stack (strokes + images)
-│   │   ├── useKeyboardShortcuts.ts  # All global shortcuts, single source
-│   │   └── useFileImage.ts    # Local image → data URL (CSP-safe)
-│   └── utils/
-│       └── ocr.ts             # Tesseract.js singleton + binarization
-│
-└── shared/
-    └── types.ts               # Shared types + IPC channel registry
-```
-
-**Data flow:**
-
-```
-Pointer Event (stylus)
-  → PenInputHandler  (pressure normalization, palm filter)
-  → PressureEngine   (width + opacity curves: linear / smooth / firm)
-  → StrokeSmoothing  (Catmull-Rom, lookback window)
-  → PredictiveInk    (low-latency preview point)
-  → StrokeRenderer   (Canvas 2D composite draw)
-  → notebookStore    (isDirty = true → 3 s autosave timer)
-  → IPC: page:save-strokes
-  → file-manager     (gzip JSON → userData/data/notebooks/{id}/pages/page-{id}.json.gz)
-```
-
----
-
-## Data Storage
-
-All notes stay on your machine. The only network access is a one-time download
-of the OCR language data (Spanish + English, ~15 MB) the first time you run OCR.
-
-```
-%APPDATA%/inknote/
-├── inknote.db                            ← sql.js snapshot (binary SQLite)
-└── data/notebooks/{notebook-id}/
-    ├── pages/
-    │   └── page-{page-id}.json.gz        ← gzipped {strokes[], images[]}
-    ├── thumbnails/
-    │   └── thumb-{page-id}.jpg
-    └── assets/
-        ├── {uuid}.pdf
-        └── img-{uuid}.{ext}
-```
-
-**SQLite schema (simplified):**
-
-```sql
-folders     (id, name, color, sort_order, created_at)
-notebooks   (id, name, subject, color, folder_id, created_at, updated_at)
-pages       (id, notebook_id, page_order, width, height, template,
-             pdf_path, pdf_page_index, stroke_data_path, thumbnail_path,
-             ocr_text, created_at, updated_at)
-```
-
-Foreign keys enabled. Atomic writes via temp→rename. `ocr_text` and `pdf_page_index` (which page of the source PDF a page shows, independent of `page_order`) are added via migration if missing.
-
----
-
-## IPC Channels
-
-All renderer↔main communication goes through `contextBridge`. Channels are typed via `Handler<TArg, TReturn>` in `src/shared/types.ts`.
-
-| Namespace | Channels |
-|---|---|
-| `folder:*` | list, create, update, delete |
-| `notebook:*` | list, get, create, update, delete, move-folder, categories |
-| `page:*` | list, create, load, save-strokes, save-thumbnail, delete, reorder |
-| `image:*` | import (file dialog), paste (clipboard), read (→ data URL) |
-| `pdf:*` | open-dialog, import-full, import, read-bytes, export-dialog, export-save |
-| `ocr:*` | save |
-| `search:*` | query (full-text on ocr_text) |
-
----
-
-## Development
-
-**Prerequisites:** Node.js 20+, npm
+## Getting started
 
 ```bash
-git clone https://github.com/benjamintaito/inknote
+git clone https://github.com/benjamintaito/inknote.git
 cd inknote
-npm install
-
-# Dev (hot reload for renderer, restarts main on changes)
+npm ci
 npm run dev
+```
 
-# Type check
-npm run typecheck
+`npm run dev` starts the app with hot reload for the interface. Changes to the main process restart the app.
 
-# Build bundles into out/
-npm run build
+## Scripts
 
-# Build + package the Windows installer into dist/
+| Command | What it does |
+|---|---|
+| `npm run dev` | Run the app in development mode |
+| `npm run build` | Build main, preload and renderer into `out/` |
+| `npm run preview` | Run the built app from `out/` |
+| `npm run lint` | ESLint |
+| `npm run typecheck` | TypeScript, for both the main process and the renderer |
+| `npm test` | Unit tests (Vitest) |
+| `npm run check` | Lint, typecheck and tests together |
+| `npm run package` | Build and create the Windows installer in `dist/` |
+
+## Building the installer
+
+On Windows:
+
+```bash
+npm ci
 npm run package
 ```
 
-The app targets Windows with a pen/touch device. Palm rejection and pressure
-curves are tuned for the HP Spectre x360 digitizer, but any stylus that reports
-through the Pointer Events API should work; a mouse works too.
+This produces `dist/InkNote-Setup-<version>.exe` (NSIS, x64). The installer is not code-signed, so Windows SmartScreen shows a warning the first time it runs.
 
----
+Pushing a tag like `v0.1.0` runs the same build on GitHub Actions and attaches the installer to a draft release.
 
-## Known Limitations
+## Architecture
 
-- **PDF export** embeds annotations as a rasterized PNG overlay per page (vector export is not implemented).
-- **OCR language data** (spa/eng) is downloaded from a CDN on first OCR run and cached by the browser layer afterwards.
-- **UI text is in Spanish** — i18n is not wired up yet.
-- No cloud sync — this is by design, but there's also no built-in backup beyond copying `%APPDATA%/inknote`.
+The code is split the way Electron splits processes:
 
-Contributions are welcome — feel free to open an issue or PR.
+```
+src/
+├── main/                 Main process (Node.js)
+│   ├── index.ts          Window, lifecycle, navigation and permission lockdown
+│   ├── ipc-handlers.ts   One handler per IPC channel, with argument validation
+│   ├── validate.ts       Runtime checks for everything the renderer sends
+│   ├── db.ts             SQLite (sql.js): schema, migrations, queries, recovery
+│   ├── file-manager.ts   Stroke files, thumbnails, imported PDFs and images
+│   ├── atomic-write.ts   Write to a temp file, fsync, rename
+│   └── dialogs.ts        Native open and save dialogs
+├── preload/
+│   └── index.ts          Exposes window.electronAPI through contextBridge
+├── renderer/src/         React interface
+│   ├── components/Canvas/    Ink input and rendering
+│   ├── components/PDF/       PDF annotation and export
+│   ├── components/Layout/    Toolbar, sidebar, page strip
+│   ├── components/Notebook/  New-notebook dialog, page templates
+│   ├── hooks/                Canvas state, undo history, shortcuts, PDF loading
+│   ├── stores/               Zustand stores: notebooks, tools, app preferences
+│   └── utils/ocr.ts          Tesseract worker
+└── shared/types.ts       Data types and the typed IPC contract
+```
 
----
+### Process boundary
+
+The renderer runs sandboxed, with context isolation on and Node integration off. The preload script exposes four things: the platform name, an `invoke` function limited to a fixed list of channels, and the two calls of the close handshake.
+
+The main process treats the renderer as untrusted:
+
+- Every handler checks that the message comes from the main frame of the app window, then validates each argument (`validate.ts`).
+- Ids are restricted to letters, digits and hyphens before they are used in a path.
+- File reads are limited to the app's data directory, checked after resolving `..` and symlinks.
+- A PDF can only be imported from a path the user just picked in the native open dialog, and an export can only be written to a path picked in the save dialog.
+- New windows, navigation and webviews are blocked, and permission requests are denied except clipboard writes.
+- The Content Security Policy allows scripts, workers and connections from the app bundle only. The app makes no network requests.
+
+The channels, with their request and response types, are declared once in `IpcInvokeMap` (`shared/types.ts`) and used by the main process, the preload script and the renderer.
+
+### Ink pipeline
+
+```
+pointer events (coalesced, with pointer capture)
+  → PenInputHandler     position, pressure, tilt, eraser button
+  → PalmRejection       drop touch contacts made while or just after the pen is down
+  → StrokeSmoothing     Catmull-Rom interpolation, pressure averaging
+  → PressureEngine      pressure → width (linear, smooth or firm curve)
+  → StrokeRenderer      Canvas 2D, one style per tool
+```
+
+There are two canvases. The stroke being drawn is painted on an overlay canvas, together with a short predicted segment ahead of the pen tip (`PredictiveInk`) to hide input latency. When the pen lifts, the stroke is added to the page canvas underneath, and only that stroke is drawn rather than the whole page.
+
+Points are stored in page coordinates, so strokes are independent of zoom. `viewport.ts` has the conversion between screen and page coordinates.
+
+The undo history (`hooks/undoHistory.ts`) keeps erasing and clearing as before/after snapshots of the stroke list, so undo restores strokes in their original stacking order.
+
+### Storage
+
+Notebook metadata lives in a SQLite database opened with sql.js (SQLite compiled to WebAssembly, so there is no native module to build). sql.js keeps the database in memory, and the app writes the whole file after every change. Stroke data is not in the database: each page has its own gzipped JSON file.
+
+```
+%APPDATA%\InkNote\
+├── inknote.db                    notebooks, folders, pages, OCR text
+├── inknote.db.bak                copy made at each successful start
+└── data\notebooks\<notebook-id>\
+    ├── pages\page-<page-id>.json.gz     strokes and image placements
+    ├── thumbnails\thumb-<page-id>.jpg
+    └── assets\                          imported PDFs and inserted images
+```
+
+Database and page files are written to a temporary file, flushed and renamed over the old one, so a crash leaves either the old version or the new one. If the database cannot be read at start, it is moved aside and the `.bak` copy is used. A page file that cannot be read is also moved aside, and the app reports the error instead of showing an empty page.
+
+### PDF
+
+pdf.js renders each PDF page to a canvas at 2× scale, and the ink canvases sit on top of it. On export, pdf-lib copies the original pages into a new document and places the ink of each page over it as a PNG image, taking page rotation and crop box into account. Pages that are not from a PDF are exported as an image of the template with the ink.
+
+### OCR
+
+Tesseract.js runs in a web worker inside the app. The worker script, the WebAssembly core and the Spanish and English language data are copied into the app at build time, so recognition needs no download. Before recognition, the strokes are rendered in black on a white bitmap.
+
+## Data and privacy
+
+Everything stays on your computer, in the folder shown above. The app has no account, no sync, no telemetry and no network access. To back up or move your notes, copy that folder while the app is closed.
+
+## Known limitations
+
+- Tesseract is trained on printed text. It reads clear block letters reasonably well and cursive handwriting poorly.
+- OCR reads the ink only, not the text of an imported PDF, and runs one page at a time when you press the button.
+- Exported ink is an image, not vector paths.
+- Pages cannot be reordered from the interface.
+- Imported PDFs are drawn at a fixed 2× scale, so they look soft at high zoom.
+- Paths to page files, PDFs and images are stored as absolute paths. A notes folder copied to a different Windows user name or drive needs those paths fixed by hand.
+- The thumbnail of the page that is open when the app closes is refreshed the next time that page is opened.
+- Only Windows is tested and packaged. The installer is unsigned.
+- The interface is in Spanish only.
+
+## Roadmap
+
+- Page reordering by drag and drop
+- Vector ink in exported PDFs
+- Selecting and moving strokes
+- Relative paths in the database, so the notes folder can be moved
+- An application icon and a signed installer
+- English interface
+
+## License
+
+[MIT](LICENSE)

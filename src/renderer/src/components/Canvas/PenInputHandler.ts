@@ -1,47 +1,52 @@
 import type { PalmRejection } from './PalmRejection'
 
 export interface RawPoint {
+  /** Container-relative coordinates (CSS px) */
   x: number
   y: number
   pressure: number
   tiltX: number
   tiltY: number
   pointerType: string
-  width: number
-  height: number
   pointerId: number
   timestamp: number
+  /** True when the stroke was started with the stylus eraser (tail button or inverted pen). */
+  eraser: boolean
 }
 
 export interface PenInputHandlerOptions {
-  /** Container-relative coordinates of the stroke start */
   onStrokeStart: (point: RawPoint) => void
   onStrokeMove: (point: RawPoint) => void
   onStrokeEnd: (point: RawPoint) => void
-  /** Optional: two-finger pan gestures (for touch) */
-  onPanStart?: (e: PointerEvent) => void
-  onPanMove?: (e: PointerEvent) => void
-  onPanEnd?: (e: PointerEvent) => void
 }
 
+/** Pointer Events: `button` 5 / `buttons` bit 32 is the pen eraser. */
+const PEN_ERASER_BUTTON = 5
+const PEN_ERASER_BUTTONS = 32
+
 /**
- * PenInputHandler — low-latency Pointer Events capture.
+ * PenInputHandler — low-latency Pointer Events capture for pen and mouse.
  *
- * Attaches to a container element (no CSS transform expected on it).
- * Uses getCoalescedEvents() where available for maximum fidelity.
- * Integrates PalmRejection before emitting callbacks.
+ * Attaches to a container element (no CSS transform expected on it) and
+ * reports strokes in container-relative coordinates. Touch is ignored here:
+ * fingers pan and zoom (see TouchGestureHandler), they never draw.
+ *
+ * - One stroke at a time: the first pen/mouse contact owns the stroke until it
+ *   lifts; other pointers are ignored meanwhile.
+ * - The pointer is captured, so the stroke continues outside the element.
+ * - pointermove batches are expanded with getCoalescedEvents(), so fast
+ *   strokes keep every sample the digitizer produced.
+ * - Each stroke event is fed to PalmRejection, which uses it to ignore touch
+ *   while the pen is in use.
  */
 export class PenInputHandler {
   private readonly el: HTMLElement
   private readonly opts: PenInputHandlerOptions
   private readonly palm: PalmRejection | null
   private activePointerId: number | null = null
+  private activeIsEraser = false
 
-  constructor(
-    element: HTMLElement,
-    options: PenInputHandlerOptions,
-    palmRejection?: PalmRejection
-  ) {
+  constructor(element: HTMLElement, options: PenInputHandlerOptions, palmRejection?: PalmRejection) {
     this.el = element
     this.opts = options
     this.palm = palmRejection ?? null
@@ -50,20 +55,19 @@ export class PenInputHandler {
 
   // ── Coordinate extraction ──────────────────────────────────────────────────
 
-  private toRaw(e: PointerEvent): RawPoint {
-    const rect = this.el.getBoundingClientRect()
+  private toRaw(e: PointerEvent, rect: DOMRect): RawPoint {
     return {
       x: e.clientX - rect.left,
       y: e.clientY - rect.top,
-      // Some digitizers report 0 for pressure until first move — default to 0.5
+      // Mice report 0.5 while pressed; some digitizers report 0 on the first
+      // sample and on pointerup. Treat "no pressure" as a medium press.
       pressure: e.pressure > 0 ? e.pressure : 0.5,
       tiltX: e.tiltX ?? 0,
       tiltY: e.tiltY ?? 0,
       pointerType: e.pointerType,
-      width: e.width,
-      height: e.height,
       pointerId: e.pointerId,
       timestamp: e.timeStamp,
+      eraser: this.activeIsEraser,
     }
   }
 
@@ -76,63 +80,61 @@ export class PenInputHandler {
     if (e.pointerType === 'mouse' && e.button !== 0) return
     // Only start a new stroke when idle
     if (this.activePointerId !== null) return
-    if (this.palm && !this.palm.shouldProcess(e)) return
+    this.palm?.shouldProcess(e)
 
     e.preventDefault()
     this.activePointerId = e.pointerId
-    // Capture so we keep receiving events even if pointer leaves the element
-    this.el.setPointerCapture(e.pointerId)
-    this.opts.onStrokeStart(this.toRaw(e))
+    this.activeIsEraser =
+      e.pointerType === 'pen' &&
+      (e.button === PEN_ERASER_BUTTON || (e.buttons & PEN_ERASER_BUTTONS) !== 0)
+    // Capture so we keep receiving events even if the pointer leaves the element
+    try { this.el.setPointerCapture(e.pointerId) } catch { /* pointer already gone */ }
+    this.opts.onStrokeStart(this.toRaw(e, this.el.getBoundingClientRect()))
   }
 
   private readonly onMove = (e: PointerEvent): void => {
     if (e.pointerId !== this.activePointerId) return
-    if (this.palm && !this.palm.shouldProcess(e)) return
-
-    e.preventDefault()
-
-    // getCoalescedEvents gives us intermediate samples the OS batched together,
-    // reducing perceived latency for fast stylus movements.
-    const events: PointerEvent[] =
-      typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [e]
-
-    for (const ev of events) {
-      this.opts.onStrokeMove(this.toRaw(ev))
-    }
-  }
-
-  private readonly onUp = (e: PointerEvent): void => {
-    if (e.pointerId !== this.activePointerId) return
-    this.palm?.shouldProcess(e) // update palm state even on up
-    e.preventDefault()
-    this.activePointerId = null
-    this.opts.onStrokeEnd(this.toRaw(e))
-  }
-
-  private readonly onCancel = (e: PointerEvent): void => {
-    if (e.pointerId !== this.activePointerId) return
     this.palm?.shouldProcess(e)
+    e.preventDefault()
+
+    // getCoalescedEvents returns the samples the browser merged into this
+    // event (one event per frame, but the digitizer reports far more often).
+    const coalesced = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : []
+    const events = coalesced.length > 0 ? coalesced : [e]
+
+    const rect = this.el.getBoundingClientRect()
+    for (const ev of events) this.opts.onStrokeMove(this.toRaw(ev, rect))
+  }
+
+  private readonly onEnd = (e: PointerEvent): void => {
+    if (e.pointerId !== this.activePointerId) return
+    this.palm?.shouldProcess(e) // keeps the pen-down state consistent
+    if (e.type === 'pointerup') e.preventDefault()
+    const point = this.toRaw(e, this.el.getBoundingClientRect())
     this.activePointerId = null
-    this.opts.onStrokeEnd(this.toRaw(e))
+    this.activeIsEraser = false
+    this.opts.onStrokeEnd(point)
   }
 
   // ── Lifecycle ──────────────────────────────────────────────────────────────
 
   private attach(): void {
-    const opt = { passive: false } as EventListenerOptions
+    const opt: AddEventListenerOptions = { passive: false }
     this.el.addEventListener('pointerdown', this.onDown, opt)
     this.el.addEventListener('pointermove', this.onMove, opt)
-    this.el.addEventListener('pointerup', this.onUp, opt)
-    this.el.addEventListener('pointercancel', this.onCancel, opt)
+    this.el.addEventListener('pointerup', this.onEnd, opt)
+    this.el.addEventListener('pointercancel', this.onEnd, opt)
   }
 
   dispose(): void {
     this.el.removeEventListener('pointerdown', this.onDown)
     this.el.removeEventListener('pointermove', this.onMove)
-    this.el.removeEventListener('pointerup', this.onUp)
-    this.el.removeEventListener('pointercancel', this.onCancel)
+    this.el.removeEventListener('pointerup', this.onEnd)
+    this.el.removeEventListener('pointercancel', this.onEnd)
     if (this.activePointerId !== null) {
       try { this.el.releasePointerCapture(this.activePointerId) } catch { /* noop */ }
+      this.activePointerId = null
+      this.palm?.reset()
     }
   }
 }

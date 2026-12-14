@@ -99,17 +99,3 @@ export function smoothPoints(points: Point[], tension = 0.5): Point[] {
 
   return result
 }
-
-/**
- * Lightweight smoothing for the live preview: only smooth the last N points
- * instead of re-computing the entire stroke on every move event.
- *
- * @param points  Full stroke point array (mutated in place for performance)
- * @param lookback How many tail points to re-smooth (default 6)
- */
-export function smoothTail(points: Point[], lookback = 6): Point[] {
-  if (points.length < 4) return smoothPoints(points)
-  const head = points.slice(0, Math.max(0, points.length - lookback))
-  const tail = points.slice(Math.max(0, points.length - lookback))
-  return [...head, ...smoothPoints(tail)]
-}

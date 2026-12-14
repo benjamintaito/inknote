@@ -1,25 +1,25 @@
 /**
  * notebookStore.ts — Zustand store for notebooks, pages, and stroke persistence.
  *
- * Auto-save: strokes are flushed to disk 3 seconds after the last change.
- * All IPC calls are forwarded to the main process via window.electronAPI.invoke.
+ * Auto-save: the active page is written 3 seconds after the last change, and
+ * always before anything that replaces it in memory (page switch, notebook
+ * switch, PDF import, export, window close). If that write fails the switch is
+ * cancelled, so unsaved ink is never dropped silently.
  */
 
 import { create } from 'zustand'
-import type { FolderMeta, NotebookMeta, PageMeta, Stroke, PageImage, StrokeFile, PageTemplate, PDFImportResult, SearchResult } from '@shared/types'
+import type { FolderMeta, NotebookMeta, PageMeta, Stroke, PageImage, PageTemplate, PDFImportResult, SearchResult } from '@shared/types'
 import { IPC } from '@shared/types'
-
-// ── Typed IPC helper ───────────────────────────────────────────────────────────
-
-function ipc<T>(channel: string, data?: unknown): Promise<T> {
-  return window.electronAPI.invoke<T>(channel, data)
-}
+import { ipc, errorMessage } from '../ipc'
 
 // ── Auto-save debounce ─────────────────────────────────────────────────────────
 
 let saveTimer: ReturnType<typeof setTimeout> | null = null
 /** The save currently being written, so later saves can wait for it. */
 let inFlightSave: Promise<void> | null = null
+
+const AUTOSAVE_DELAY_MS = 3000
+const AUTOSAVE_RETRY_MS = 10000
 
 function clearSaveTimer() {
   if (saveTimer !== null) { clearTimeout(saveTimer); saveTimer = null }
@@ -77,7 +77,9 @@ interface NotebookState {
   // ── Stroke / image actions (called from canvas) ───────────────────────────────
   setStrokes:      (strokes: Stroke[]) => void
   setImages:       (images: PageImage[]) => void
-  saveCurrentPage: () => Promise<void>
+  /** Write the active page if it has unsaved changes. Resolves to false if the
+   *  page is still dirty afterwards (the write failed; `error` says why). */
+  saveCurrentPage: () => Promise<boolean>
   /** Save a page thumbnail. `target` defaults to the active page — pass it
    *  explicitly when capturing the page being navigated away from. */
   saveThumbnail:   (base64: string, target?: { notebookId: string; pageId: string }) => Promise<void>
@@ -121,15 +123,15 @@ export const useNotebookStore = create<NotebookState>((set, get) => ({
 
   fetchFolders: async () => {
     try {
-      const folders = await ipc<FolderMeta[]>(IPC.FOLDER_LIST)
+      const folders = await ipc(IPC.FOLDER_LIST)
       set({ folders })
     } catch (e) {
-      set({ error: String(e) })
+      set({ error: errorMessage(e) })
     }
   },
 
   createFolder: async (name, color) => {
-    const folder = await ipc<FolderMeta>(IPC.FOLDER_CREATE, { name, color })
+    const folder = await ipc(IPC.FOLDER_CREATE, { name, color })
     set((s) => ({ folders: [...s.folders, folder] }))
     return folder
   },
@@ -169,17 +171,17 @@ export const useNotebookStore = create<NotebookState>((set, get) => ({
     try {
       set({ isLoading: true, error: null })
       const [notebooks, folders] = await Promise.all([
-        ipc<NotebookMeta[]>(IPC.NOTEBOOK_LIST),
-        ipc<FolderMeta[]>(IPC.FOLDER_LIST),
+        ipc(IPC.NOTEBOOK_LIST),
+        ipc(IPC.FOLDER_LIST),
       ])
       set({ notebooks, folders, isLoading: false })
     } catch (e) {
-      set({ error: String(e), isLoading: false })
+      set({ error: errorMessage(e), isLoading: false })
     }
   },
 
   createNotebook: async (data) => {
-    const nb = await ipc<NotebookMeta>(IPC.NOTEBOOK_CREATE, data)
+    const nb = await ipc(IPC.NOTEBOOK_CREATE, data)
     set((s) => ({ notebooks: [nb, ...s.notebooks] }))
     return nb
   },
@@ -206,12 +208,12 @@ export const useNotebookStore = create<NotebookState>((set, get) => ({
 
     // Flush the outgoing page: its pending auto-save would otherwise be
     // dropped once activePage is cleared below.
-    await get().saveCurrentPage()
+    if (!(await get().saveCurrentPage())) return
 
-    set({ activeNotebook: nb, isLoading: true, activePage: null, strokes: [], images: [], isDirty: false })
+    set({ activeNotebook: nb, isLoading: true, pages: [], activePage: null, strokes: [], images: [], isDirty: false })
     clearSaveTimer()
     try {
-      const pages = await ipc<PageMeta[]>(IPC.PAGE_LIST, { notebookId: id })
+      const pages = await ipc(IPC.PAGE_LIST, { notebookId: id })
       // Another notebook was selected while this one was loading
       if (get().activeNotebook?.id !== id) return
       set({ pages, isLoading: false })
@@ -221,13 +223,13 @@ export const useNotebookStore = create<NotebookState>((set, get) => ({
         await get().selectPage(pages[0])
       }
     } catch (e) {
-      set({ error: String(e), isLoading: false })
+      set({ error: errorMessage(e), isLoading: false })
     }
   },
 
   fetchCategories: async () => {
     try {
-      const categories = await ipc<string[]>(IPC.NOTEBOOK_CATEGORIES)
+      const categories = await ipc(IPC.NOTEBOOK_CATEGORIES)
       set({ categories })
     } catch {
       // non-critical, ignore
@@ -240,7 +242,7 @@ export const useNotebookStore = create<NotebookState>((set, get) => ({
     const { activeNotebook } = get()
     if (!activeNotebook) throw new Error('No active notebook')
 
-    const page = await ipc<PageMeta>(IPC.PAGE_CREATE, {
+    const page = await ipc(IPC.PAGE_CREATE, {
       notebookId: activeNotebook.id,
       template,
     })
@@ -250,8 +252,9 @@ export const useNotebookStore = create<NotebookState>((set, get) => ({
   },
 
   selectPage: async (page) => {
-    // Save current page before switching (also waits for an in-flight save)
-    await get().saveCurrentPage()
+    // Save current page before switching (also waits for an in-flight save).
+    // If it can't be saved, stay on it rather than discard what was drawn.
+    if (!(await get().saveCurrentPage())) return
 
     set({ activePage: page, isLoading: true, strokes: [], images: [], isDirty: false })
     clearSaveTimer()
@@ -260,7 +263,7 @@ export const useNotebookStore = create<NotebookState>((set, get) => ({
     if (!activeNotebook) { set({ isLoading: false }); return }
 
     try {
-      const file = await ipc<StrokeFile | null>(IPC.PAGE_LOAD, {
+      const file = await ipc(IPC.PAGE_LOAD, {
         notebookId: activeNotebook.id,
         pageId: page.id,
       })
@@ -269,7 +272,7 @@ export const useNotebookStore = create<NotebookState>((set, get) => ({
       set({ strokes: file?.strokes ?? [], images: file?.images ?? [], isLoading: false })
     } catch (e) {
       if (get().activePage?.id !== page.id) return
-      set({ error: String(e), isLoading: false })
+      set({ error: errorMessage(e), isLoading: false })
     }
   },
 
@@ -310,54 +313,66 @@ export const useNotebookStore = create<NotebookState>((set, get) => ({
     if (get().isLoading) return
     set({ strokes, isDirty: true })
     clearSaveTimer()
-    saveTimer = setTimeout(() => void get().saveCurrentPage(), 3000)
+    saveTimer = setTimeout(() => void get().saveCurrentPage(), AUTOSAVE_DELAY_MS)
   },
 
   setImages: (images) => {
     if (get().isLoading) return
     set({ images, isDirty: true })
     clearSaveTimer()
-    saveTimer = setTimeout(() => void get().saveCurrentPage(), 3000)
+    saveTimer = setTimeout(() => void get().saveCurrentPage(), AUTOSAVE_DELAY_MS)
   },
 
   saveCurrentPage: async () => {
     clearSaveTimer()
-    // Serialize saves: wait for the one in flight, then write the latest state
-    while (inFlightSave) await inFlightSave
 
-    const { activeNotebook, activePage, strokes, images, isDirty } = get()
-    if (!activeNotebook || !activePage || !isDirty) return
+    // Loop: ink drawn while a write is in flight leaves the page dirty again,
+    // and callers rely on "resolved true" meaning everything is on disk.
+    for (;;) {
+      // Serialize saves: wait for the one in flight, then write the latest state
+      while (inFlightSave) await inFlightSave
 
-    const save = (async () => {
-      set({ isSaving: true })
-      try {
-        await ipc(IPC.PAGE_SAVE_STROKES, {
-          notebookId: activeNotebook.id,
-          pageId:     activePage.id,
-          strokes,
-          images,
-          metadata: {
-            template: activePage.template,
-            width:    activePage.width,
-            height:   activePage.height,
-          },
-        })
-        // Only mark clean if nothing changed while the write was in flight
-        const s = get()
-        if (s.activePage?.id === activePage.id && s.strokes === strokes && s.images === images) {
-          set({ isDirty: false })
+      const { activeNotebook, activePage, strokes, images, isDirty } = get()
+      if (!activeNotebook || !activePage || !isDirty) return true
+
+      let failed = false
+      const save = (async () => {
+        set({ isSaving: true })
+        try {
+          await ipc(IPC.PAGE_SAVE_STROKES, {
+            notebookId: activeNotebook.id,
+            pageId:     activePage.id,
+            strokes,
+            images,
+            metadata: {
+              template: activePage.template,
+              width:    activePage.width,
+              height:   activePage.height,
+            },
+          })
+          // Only mark clean if nothing changed while the write was in flight
+          const s = get()
+          if (s.activePage?.id === activePage.id && s.strokes === strokes && s.images === images) {
+            set({ isDirty: false })
+          }
+        } catch (e) {
+          failed = true
+          set({ error: `No se pudo guardar la página: ${errorMessage(e)}` })
+        } finally {
+          set({ isSaving: false })
         }
-      } catch (e) {
-        set({ error: `No se pudo guardar la página: ${String(e)}` })
+      })()
+      inFlightSave = save
+      try {
+        await save
       } finally {
-        set({ isSaving: false })
+        if (inFlightSave === save) inFlightSave = null
       }
-    })()
-    inFlightSave = save
-    try {
-      await save
-    } finally {
-      if (inFlightSave === save) inFlightSave = null
+      if (failed) {
+        // Try again later; the page stays dirty
+        if (saveTimer === null) saveTimer = setTimeout(() => void get().saveCurrentPage(), AUTOSAVE_RETRY_MS)
+        return false
+      }
     }
   },
 
@@ -367,7 +382,7 @@ export const useNotebookStore = create<NotebookState>((set, get) => ({
     const pageId     = target?.pageId     ?? activePage?.id
     if (!notebookId || !pageId) return
     try {
-      const result = await ipc<{ thumbnailPath: string; updatedAt: string } | null>(
+      const result = await ipc(
         IPC.PAGE_SAVE_THUMBNAIL, { notebookId, pageId, base64 }
       )
       if (!result) return  // page was deleted meanwhile
@@ -384,11 +399,12 @@ export const useNotebookStore = create<NotebookState>((set, get) => ({
   // ── PDF import ─────────────────────────────────────────────────────────────────
 
   importPDFFull: async (sourcePath, name) => {
-    const result = await ipc<PDFImportResult>(IPC.PDF_IMPORT_FULL, { sourcePath, name })
-    // Flush the outgoing page before replacing the active notebook
-    await get().saveCurrentPage()
-    clearSaveTimer()
+    const result = await ipc(IPC.PDF_IMPORT_FULL, { sourcePath, name })
     set((s) => ({ notebooks: [result.notebook, ...s.notebooks] }))
+    // Flush the outgoing page before replacing the active notebook. If that
+    // fails the new notebook is still listed in the sidebar, just not opened.
+    if (!(await get().saveCurrentPage())) return result
+    clearSaveTimer()
     set({ activeNotebook: result.notebook, pages: result.pages, activePage: null, strokes: [], images: [], isDirty: false, isLoading: false })
     if (result.pages.length > 0) {
       await get().selectPage(result.pages[0])
@@ -418,7 +434,7 @@ export const useNotebookStore = create<NotebookState>((set, get) => ({
         await ipc(IPC.OCR_SAVE, { pageId: activePage.id, text })
       }
     } catch (e) {
-      set({ error: String(e) })
+      set({ error: `No se pudo reconocer el texto: ${errorMessage(e)}` })
     } finally {
       set({ isOCRRunning: false })
     }
@@ -435,7 +451,7 @@ export const useNotebookStore = create<NotebookState>((set, get) => ({
       return
     }
     try {
-      const results = await ipc<SearchResult[]>(IPC.SEARCH_QUERY, { query })
+      const results = await ipc(IPC.SEARCH_QUERY, { query })
       set({ searchResults: results })
     } catch {
       set({ searchResults: [] })
@@ -451,10 +467,11 @@ export const useNotebookStore = create<NotebookState>((set, get) => ({
 
 // ── Save on window close (flush any pending auto-save) ────────────────────────
 
-// The main process keeps the window open until we confirm the flush is done.
-window.electronAPI.on(IPC.APP_BEFORE_CLOSE, () => {
+// The main process keeps the window open until we confirm the flush is done
+// (or its own timeout expires).
+window.electronAPI.onBeforeClose(() => {
   void useNotebookStore.getState().saveCurrentPage()
-    .finally(() => window.electronAPI.send(IPC.APP_CLOSE_READY))
+    .finally(() => window.electronAPI.confirmClose())
 })
 
 // Reloads don't go through the close handshake, so this is best effort only.
