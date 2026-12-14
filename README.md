@@ -5,6 +5,10 @@
 
 InkNote is a handwriting note app for Windows laptops and tablets with a pen. You write on A4 pages or on top of an imported PDF, organise pages into notebooks and folders, and everything is stored on your own disk. It is an Electron app written in TypeScript and React.
 
+![A handwritten Calculus page in InkNote: notes on double integrals in black, blue, red and green ink, a highlighted phrase and a sketch of the integration region, with the notebook tree and page thumbnails on the side](docs/images/notebook.png)
+
+*Screenshots use sample notebooks and a sample PDF.*
+
 I built it for my own university notes on an HP Spectre x360. It works with any stylus that reports through the browser Pointer Events API, and with a mouse.
 
 The interface is in Spanish.
@@ -31,6 +35,8 @@ The interface is in Spanish.
 
 - Import a PDF as a notebook, one page per PDF page, and write on it.
 - Export a notebook back to PDF. On PDF notebooks the original pages are kept as they are (text stays selectable) and the ink is added on top.
+
+![An imported PDF of class notes annotated with yellow highlighter, a red box and underline, a blue bracket and handwritten margin notes](docs/images/pdf-annotation.png)
 
 **Images**
 
