@@ -1,4 +1,5 @@
 import { useRef, useEffect } from 'react'
+import { errorMessage } from '../../ipc'
 import { Plus, Trash2 } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
 import { useNotebookStore } from '../../stores/notebookStore'
@@ -6,7 +7,7 @@ import { useFileImage } from '../../hooks/useFileImage'
 import type { PageMeta } from '@shared/types'
 
 function reportError(e: unknown) {
-  useNotebookStore.setState({ error: e instanceof Error ? e.message : String(e) })
+  useNotebookStore.setState({ error: errorMessage(e) })
 }
 
 // ── Page card ─────────────────────────────────────────────────────────────────
