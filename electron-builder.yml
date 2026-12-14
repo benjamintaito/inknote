@@ -1,6 +1,6 @@
 appId: com.inknote.app
 productName: InkNote
-copyright: Copyright © 2026 InkNote
+copyright: Copyright © 2026 Benjamín Taito
 
 directories:
   buildResources: build
@@ -8,6 +8,7 @@ directories:
 
 files:
   - out/**/*
+  - package.json
   - "!**/*.map"
 
 # sql.js loads its WASM binary from process.resourcesPath in packaged builds
@@ -23,8 +24,8 @@ win:
         - x64
   artifactName: ${productName}-Setup-${version}.${ext}
   requestedExecutionLevel: asInvoker
-  signingHashAlgorithms: []
-  sign: false
+  # No code-signing certificate is configured, so the installer is unsigned
+  # and Windows SmartScreen will warn on first run.
 
 nsis:
   oneClick: false
@@ -33,5 +34,6 @@ nsis:
   createStartMenuShortcut: true
   shortcutName: InkNote
 
-npmRebuild: true
+# No native modules: nothing to rebuild against Electron's ABI
+npmRebuild: false
 asar: true
