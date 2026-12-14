@@ -101,9 +101,7 @@ export interface PageMeta {
 export const IPC = {
   // Notebooks
   NOTEBOOK_LIST:        'notebook:list',
-  NOTEBOOK_GET:         'notebook:get',
   NOTEBOOK_CREATE:      'notebook:create',
-  NOTEBOOK_UPDATE:      'notebook:update',
   NOTEBOOK_DELETE:      'notebook:delete',
   NOTEBOOK_CATEGORIES:  'notebook:categories',
   NOTEBOOK_MOVE_FOLDER: 'notebook:move-folder',
@@ -127,9 +125,6 @@ export const IPC = {
   IMAGE_IMPORT: 'image:import',   // open file dialog, copy to assets
   IMAGE_PASTE:  'image:paste',    // receive buffer from clipboard, save to assets
   IMAGE_READ:   'image:read',     // read image file → base64 data URL
-
-  // Assets
-  PDF_IMPORT: 'pdf:import',
 
   // PDF workflow
   PDF_OPEN_DIALOG:   'pdf:open-dialog',
@@ -162,4 +157,65 @@ export interface SearchResult {
   notebookName: string
   pageOrder: number
   excerpt: string
+}
+
+// ─── Typed IPC contract ───────────────────────────────────────────────────────
+//
+// One entry per ipcRenderer.invoke channel: the single argument the renderer
+// sends and the value the main process resolves with. The preload script only
+// forwards channels listed here, and both sides are type-checked against it.
+
+export interface IpcInvokeMap {
+  [IPC.NOTEBOOK_LIST]:        { req: void; res: NotebookMeta[] }
+  [IPC.NOTEBOOK_CREATE]:      { req: { name: string; subject?: string; color?: string; folderId?: string | null }; res: NotebookMeta }
+  [IPC.NOTEBOOK_DELETE]:      { req: { id: string }; res: void }
+  [IPC.NOTEBOOK_CATEGORIES]:  { req: void; res: string[] }
+  [IPC.NOTEBOOK_MOVE_FOLDER]: { req: { notebookId: string; folderId: string | null }; res: void }
+
+  [IPC.FOLDER_LIST]:   { req: void; res: FolderMeta[] }
+  [IPC.FOLDER_CREATE]: { req: { name: string; color?: string }; res: FolderMeta }
+  [IPC.FOLDER_UPDATE]: { req: { id: string; name?: string; color?: string }; res: void }
+  [IPC.FOLDER_DELETE]: { req: { id: string }; res: void }
+
+  [IPC.PAGE_LIST]:           { req: { notebookId: string }; res: PageMeta[] }
+  [IPC.PAGE_CREATE]:         { req: { notebookId: string; template?: PageTemplate }; res: PageMeta }
+  [IPC.PAGE_LOAD]:           { req: { notebookId: string; pageId: string }; res: StrokeFile | null }
+  [IPC.PAGE_SAVE_STROKES]:   { req: { notebookId: string; pageId: string; strokes: Stroke[]; images?: PageImage[]; metadata: StrokeFile['metadata'] }; res: void }
+  [IPC.PAGE_SAVE_THUMBNAIL]: { req: { notebookId: string; pageId: string; base64: string }; res: { thumbnailPath: string; updatedAt: string } | null }
+  [IPC.PAGE_DELETE]:         { req: { notebookId: string; pageId: string }; res: void }
+  [IPC.PAGE_REORDER]:        { req: { notebookId: string; pageIds: string[] }; res: void }
+
+  [IPC.IMAGE_IMPORT]: { req: { notebookId: string }; res: { filePath: string } | null }
+  [IPC.IMAGE_PASTE]:  { req: { notebookId: string; bytes: Uint8Array; ext: string }; res: { filePath: string } }
+  [IPC.IMAGE_READ]:   { req: { filePath: string }; res: string | null }
+
+  [IPC.PDF_OPEN_DIALOG]:   { req: void; res: string | null }
+  [IPC.PDF_IMPORT_FULL]:   { req: { sourcePath: string; name: string }; res: PDFImportResult }
+  [IPC.PDF_READ_BYTES]:    { req: { filePath: string }; res: Uint8Array }
+  [IPC.PDF_EXPORT_DIALOG]: { req: { defaultName: string }; res: string | null }
+  [IPC.PDF_EXPORT_SAVE]:   { req: { filePath: string; bytes: Uint8Array }; res: void }
+
+  [IPC.OCR_SAVE]:     { req: { pageId: string; text: string }; res: void }
+  [IPC.SEARCH_QUERY]: { req: { query: string }; res: SearchResult[] }
+}
+
+export type IpcInvokeChannel = keyof IpcInvokeMap
+export type IpcRequest<C extends IpcInvokeChannel>  = IpcInvokeMap[C]['req']
+export type IpcResponse<C extends IpcInvokeChannel> = IpcInvokeMap[C]['res']
+/** Argument list for `invoke(channel, ...)`: empty when the channel takes no payload. */
+export type IpcArgs<C extends IpcInvokeChannel> = IpcRequest<C> extends void ? [] : [IpcRequest<C>]
+
+/** Runtime list of the invoke channels, used by the preload allowlist. */
+export const IPC_INVOKE_CHANNELS: readonly IpcInvokeChannel[] = (Object.values(IPC) as IpcChannel[]).filter(
+  (c): c is IpcInvokeChannel => c !== IPC.APP_BEFORE_CLOSE && c !== IPC.APP_CLOSE_READY
+)
+
+/** The API the preload script exposes to the renderer as `window.electronAPI`. */
+export interface ElectronAPI {
+  platform: string
+  invoke<C extends IpcInvokeChannel>(channel: C, ...args: IpcArgs<C>): Promise<IpcResponse<C>>
+  /** Called when the window is about to close; returns an unsubscribe function. */
+  onBeforeClose(callback: () => void): () => void
+  /** Tell the main process that pending work was flushed and the window may close. */
+  confirmClose(): void
 }

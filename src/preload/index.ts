@@ -1,14 +1,30 @@
 import { contextBridge, ipcRenderer } from 'electron'
+import { IPC, IPC_INVOKE_CHANNELS } from '../shared/types'
+import type { ElectronAPI } from '../shared/types'
 
-// Expose a safe API from the main process to the renderer
-contextBridge.exposeInMainWorld('electronAPI', {
+// The renderer gets exactly three capabilities: call an allowlisted invoke
+// channel, learn that the window is about to close, and confirm it may close.
+// ipcRenderer itself is never exposed.
+
+const invokeChannels = new Set<string>(IPC_INVOKE_CHANNELS)
+
+const api: ElectronAPI = {
   platform: process.platform,
-  send: (channel: string, data?: unknown) => ipcRenderer.send(channel, data),
-  on: (channel: string, callback: (...args: unknown[]) => void) => {
-    const subscription = (_: Electron.IpcRendererEvent, ...args: unknown[]) =>
-      callback(...args)
-    ipcRenderer.on(channel, subscription)
-    return () => ipcRenderer.removeListener(channel, subscription)
+
+  invoke: (channel: string, ...args: unknown[]) => {
+    if (!invokeChannels.has(channel)) {
+      return Promise.reject(new Error(`IPC channel not allowed: ${String(channel)}`))
+    }
+    return ipcRenderer.invoke(channel, ...args)
   },
-  invoke: (channel: string, data?: unknown) => ipcRenderer.invoke(channel, data)
-})
+
+  onBeforeClose: (callback) => {
+    const listener = () => callback()
+    ipcRenderer.on(IPC.APP_BEFORE_CLOSE, listener)
+    return () => { ipcRenderer.removeListener(IPC.APP_BEFORE_CLOSE, listener) }
+  },
+
+  confirmClose: () => ipcRenderer.send(IPC.APP_CLOSE_READY),
+}
+
+contextBridge.exposeInMainWorld('electronAPI', api)
