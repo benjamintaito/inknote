@@ -1,11 +1,16 @@
 /**
- * ocr.ts — Tesseract.js v7 wrapper for on-device handwriting recognition.
+ * ocr.ts — Tesseract.js wrapper for on-device handwriting recognition.
+ *
+ * Everything runs locally: the Tesseract worker script, its WebAssembly core
+ * and the Spanish/English language data are copied into the renderer bundle at
+ * build time (see `ocrAssets` in electron.vite.config.ts) and loaded from
+ * there. Nothing is downloaded and no page content leaves the machine.
  *
  * Design:
- * - Singleton worker (lazy-init, reused across calls to avoid reload overhead)
- * - Pre-processes strokes to a high-contrast black-on-white bitmap
- * - Progress is reported via an optional callback
- * - Does NOT block the main thread for recognition (Tesseract runs in its own worker)
+ * - One worker, created on first use and reused; it is shut down after a few
+ *   minutes without OCR so it does not hold its memory for the whole session
+ * - Strokes are rendered to a high-contrast black-on-white bitmap first
+ * - Recognition runs in the worker, off the UI thread
  */
 
 import { createWorker, type Worker } from 'tesseract.js'
@@ -14,14 +19,34 @@ import { renderAllStrokes } from '../components/Canvas/StrokeRenderer'
 
 // ── Worker singleton ────────────────────────────────────────────────────────────
 
+const OCR_LANGUAGES = ['spa', 'eng']
+const IDLE_SHUTDOWN_MS = 3 * 60 * 1000
+
 let _workerPromise: Promise<Worker> | null = null
 let _progressCb: ((p: OCRProgress) => void) | null = null
+let _idleTimer: ReturnType<typeof setTimeout> | null = null
+let _unloadHooked = false
+
+/** URL of a file under `ocr/` in the renderer bundle (http in dev, file:// when packaged). */
+const assetUrl = (path: string) => new URL(`ocr/${path}`, document.baseURI).href
 
 function getWorker(): Promise<Worker> {
-  if (!_workerPromise) {
+  if (_idleTimer !== null) { clearTimeout(_idleTimer); _idleTimer = null }
+  if (!_unloadHooked) {
     // Registered here (not in main.tsx) so this module stays lazily loaded
-    window.addEventListener('beforeunload', () => { void terminateOCRWorker() }, { once: true })
-    _workerPromise = createWorker(['spa', 'eng'], 1, {
+    _unloadHooked = true
+    window.addEventListener('beforeunload', () => { void terminateOCRWorker() })
+  }
+  if (!_workerPromise) {
+    _workerPromise = createWorker(OCR_LANGUAGES, 1, {
+      workerPath:    assetUrl('worker.min.js'),
+      corePath:      assetUrl('core'),
+      langPath:      assetUrl('lang'),
+      // Load the worker straight from its URL: the default wraps it in a blob
+      // that importScripts() a CDN copy, which the CSP rightly refuses
+      workerBlobURL: false,
+      // The language data ships with the app; no need to copy it to IndexedDB
+      cacheMethod:   'none',
       logger: (m: { status: string; progress: number }) => {
         if (m.status === 'recognizing text') {
           _progressCb?.({
@@ -32,10 +57,18 @@ function getWorker(): Promise<Worker> {
       },
     }).catch((err) => {
       _workerPromise = null // Allow retry on next call
-      throw err
+      throw err instanceof Error ? err : new Error(String(err))
     })
   }
   return _workerPromise
+}
+
+function scheduleIdleShutdown(): void {
+  if (_idleTimer !== null) clearTimeout(_idleTimer)
+  _idleTimer = setTimeout(() => {
+    _idleTimer = null
+    void terminateOCRWorker()
+  }, IDLE_SHUTDOWN_MS)
 }
 
 // ── Image pre-processing ────────────────────────────────────────────────────────
@@ -137,14 +170,16 @@ export async function recognizeText(
     return data.text.trim()
   } finally {
     _progressCb = null
+    scheduleIdleShutdown()
   }
 }
 
-/** Release the singleton worker (call on app unload if needed). */
+/** Shut the worker down and free its memory. The next recognizeText() starts a new one. */
 export async function terminateOCRWorker(): Promise<void> {
-  if (_workerPromise) {
-    const w = await _workerPromise.catch(() => null)
-    await w?.terminate()
-    _workerPromise = null
-  }
+  if (_idleTimer !== null) { clearTimeout(_idleTimer); _idleTimer = null }
+  const pending = _workerPromise
+  if (!pending) return
+  _workerPromise = null
+  const worker = await pending.catch(() => null)
+  await worker?.terminate()
 }
