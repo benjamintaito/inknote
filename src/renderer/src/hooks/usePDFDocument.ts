@@ -2,10 +2,9 @@ import { useRef, useCallback, useState, useEffect } from 'react'
 import { GlobalWorkerOptions, getDocument } from 'pdfjs-dist'
 import type { PDFDocumentProxy, PDFPageProxy, RenderTask } from 'pdfjs-dist'
 
-// Configure worker — pdfjs-dist v3 uses .js (not .mjs)
-// @ts-ignore
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.js?url'
-GlobalWorkerOptions.workerSrc = pdfWorkerUrl as string
+// The pdf.js worker is bundled with the app and loaded from its own URL
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
+GlobalWorkerOptions.workerSrc = pdfWorkerUrl
 
 export const PDF_RENDER_SCALE = 2  // render at 2× for crisp display
 
@@ -29,10 +28,10 @@ export function usePDFDocument() {
         await old.destroy()
       }
       cacheRef.current.clear()
-      // Defensive: ensure we have a proper Uint8Array (IPC may send a plain object)
-      const safeBytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(Object.values(bytes as unknown as Record<string, number>))
-      // isEvalSupported: false — never compile font programs with eval
-      // (mitigates CVE-2024-4367 in pdf.js < 4.2)
+      // pdf.js transfers the buffer to its worker; give it its own copy
+      const safeBytes = new Uint8Array(bytes)
+      // isEvalSupported: false: never compile font programs with eval
+      // (the CSP forbids it anyway)
       const loadingTask = getDocument({ data: safeBytes, isEvalSupported: false })
       const doc = await loadingTask.promise
       // A newer loadPDF call superseded this one

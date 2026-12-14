@@ -1,21 +1,19 @@
-import { useRef, useEffect, useCallback, RefObject } from 'react'
+import { useRef, useEffect, useCallback, type RefObject } from 'react'
 import { ChevronLeft, ChevronRight, Download, Loader2 } from 'lucide-react'
 import { useNotebookStore } from '../../stores/notebookStore'
 import { useInkCanvas } from '../../hooks/useInkCanvas'
+import { useImageInsertion } from '../../hooks/useImageInsertion'
+import { useSpacePan } from '../../hooks/useSpacePan'
 import { usePDFDocument } from '../../hooks/usePDFDocument'
+import { ipc, errorMessage } from '../../ipc'
 import { TouchGestureHandler } from '../Canvas/TouchGestureHandler'
+import { clampScale, fitToContainer, viewportTransform, zoomAtPoint } from '../Canvas/viewport'
 import { DEFAULT_TOOL_SETTINGS } from '../Canvas/toolDefaults'
 import { exportAnnotatedPDF } from './pdfExport'
 import ImageSelectionOverlay from '../Canvas/ImageSelectionOverlay'
 import type { InkToolSettings } from '../../hooks/useInkCanvas'
 import type { Viewport, PageImage } from '@shared/types'
 import { IPC } from '@shared/types'
-
-// ── IPC helper ─────────────────────────────────────────────────────────────────
-
-function ipc<T>(channel: string, data?: unknown): Promise<T> {
-  return window.electronAPI.invoke<T>(channel, data)
-}
 
 // ── Thumbnail generation ───────────────────────────────────────────────────────
 
@@ -29,13 +27,6 @@ function generateCompositeThumbnail(pdfCanvas: HTMLCanvasElement, strokeCanvas: 
   ctx.drawImage(strokeCanvas, 0, 0, W, h)
   return off.toDataURL('image/jpeg', 0.75)
 }
-
-// ── Constants ──────────────────────────────────────────────────────────────────
-
-const MIN_SCALE = 0.05
-const MAX_SCALE = 8
-
-function clampScale(s: number) { return Math.min(MAX_SCALE, Math.max(MIN_SCALE, s)) }
 
 // ── Props ──────────────────────────────────────────────────────────────────────
 
@@ -59,7 +50,7 @@ export default function PDFAnnotator({ toolSettingsRef }: PDFAnnotatorProps) {
   const activeToolRef   = toolSettingsRef ?? internalToolRef
 
   const {
-    undo, redo, clearCanvas, isDrawingRef,
+    undo, redo, clearCanvas, isDrawingRef, palm,
     loadPageData, addImageToPage, updateImageInPage, removeImageFromPage,
   } = useInkCanvas(
     containerRef,
@@ -73,7 +64,8 @@ export default function PDFAnnotator({ toolSettingsRef }: PDFAnnotatorProps) {
 
   // Track the currently loaded PDF path to avoid reloading the same PDF
   const currentPdfPathRef = useRef<string | null>(null)
-  const prevPageRef       = useRef<{ id: string; notebookId: string } | null>(null)
+  const prevPageRef       = useRef<{ id: string; notebookId: string; hadThumbnail: boolean } | null>(null)
+  const pageTouchedRef    = useRef(false)                 // current page was edited since it was loaded
   const pdfReadyPageIdRef = useRef<string | null>(null)   // PDF layer rendered for this page
   const renderingPageIdRef = useRef<string | null>(null)  // PDF render in progress for this page
   const loadedPageIdRef   = useRef<string | null>(null)   // strokes/images applied for this page
@@ -82,7 +74,7 @@ export default function PDFAnnotator({ toolSettingsRef }: PDFAnnotatorProps) {
 
   const applyTransform = useCallback(() => {
     const vp = viewportRef.current
-    const t = `translate(${vp.offsetX}px, ${vp.offsetY}px) scale(${vp.scale})`
+    const t = viewportTransform(vp)
     if (pdfCanvasRef.current)     pdfCanvasRef.current.style.transform     = t
     if (bgCanvasRef.current)      bgCanvasRef.current.style.transform      = t
     if (overlayCanvasRef.current) overlayCanvasRef.current.style.transform = t
@@ -94,14 +86,7 @@ export default function PDFAnnotator({ toolSettingsRef }: PDFAnnotatorProps) {
 
   const zoomAt = useCallback(
     (screenX: number, screenY: number, factor: number) => {
-      const vp = viewportRef.current
-      const newScale = clampScale(vp.scale * factor)
-      const ratio = newScale / vp.scale
-      viewportRef.current = {
-        scale:   newScale,
-        offsetX: screenX - ratio * (screenX - vp.offsetX),
-        offsetY: screenY - ratio * (screenY - vp.offsetY),
-      }
+      viewportRef.current = zoomAtPoint(viewportRef.current, screenX, screenY, factor)
       applyTransform()
     },
     [applyTransform]
@@ -113,12 +98,7 @@ export default function PDFAnnotator({ toolSettingsRef }: PDFAnnotatorProps) {
     const container = containerRef.current
     if (!container) return
     const { width, height } = container.getBoundingClientRect()
-    const scale = clampScale(Math.min(width / canvasW, height / canvasH) * 0.92)
-    viewportRef.current = {
-      scale,
-      offsetX: (width - canvasW * scale) / 2,
-      offsetY: (height - canvasH * scale) / 2,
-    }
+    viewportRef.current = fitToContainer(width, height, canvasW, canvasH)
     applyTransform()
   }, [applyTransform])
 
@@ -139,11 +119,15 @@ export default function PDFAnnotator({ toolSettingsRef }: PDFAnnotatorProps) {
 
     async function handleState(state: ReturnType<typeof useNotebookStore.getState>) {
       const page = state.activePage
+      if (state.isDirty) pageTouchedRef.current = true
 
       // Page switched: snapshot the outgoing page's canvas as its thumbnail
+      // (only if it changed or never had one — flipping pages must not write files)
       if (page?.id !== prevPageRef.current?.id) {
         const prev = prevPageRef.current
-        if (prev && pdfCanvasRef.current && bgCanvasRef.current) {
+        const prevWasRendered = prev !== null && pdfReadyPageIdRef.current === prev.id
+        if (prev && prevWasRendered && (pageTouchedRef.current || !prev.hadThumbnail) &&
+            pdfCanvasRef.current && bgCanvasRef.current) {
           try {
             const thumbnail = generateCompositeThumbnail(pdfCanvasRef.current, bgCanvasRef.current)
             void useNotebookStore.getState().saveThumbnail(thumbnail, {
@@ -154,9 +138,12 @@ export default function PDFAnnotator({ toolSettingsRef }: PDFAnnotatorProps) {
             // ignore thumbnail errors
           }
         }
-        prevPageRef.current = page ? { id: page.id, notebookId: page.notebookId } : null
+        prevPageRef.current = page
+          ? { id: page.id, notebookId: page.notebookId, hadThumbnail: page.thumbnailPath !== null }
+          : null
         pdfReadyPageIdRef.current = null
         loadedPageIdRef.current = null
+        pageTouchedRef.current = false
         // Clear the outgoing page's ink so it can't be edited as the new page's
         loadPageData([], [], 'pdf')
       }
@@ -172,13 +159,12 @@ export default function PDFAnnotator({ toolSettingsRef }: PDFAnnotatorProps) {
           if (pdfPath !== currentPdfPathRef.current) {
             currentPdfPathRef.current = pdfPath
             try {
-              const raw = await ipc<Uint8Array>(IPC.PDF_READ_BYTES, { filePath: pdfPath })
-              // Normalise: IPC may deliver Buffer as a plain object on some Electron versions
-              const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(Object.values(raw as unknown as Record<string, number>))
-              await loadPDF(bytes)
+              await loadPDF(await ipc(IPC.PDF_READ_BYTES, { filePath: pdfPath }))
             } catch (e) {
-              console.error('[InkNote] Failed to load PDF bytes:', e)
+              console.error('[InkNote] Failed to load PDF:', e)
               currentPdfPathRef.current = null
+              const msg = errorMessage(e)
+              useNotebookStore.setState({ error: `No se pudo abrir el PDF: ${msg}` })
               return
             }
           }
@@ -246,63 +232,13 @@ export default function PDFAnnotator({ toolSettingsRef }: PDFAnnotatorProps) {
     recenterViewport(800, 1000)
   }, [recenterViewport])
 
-  // ── Image import from file (triggered by Toolbar) ────────────────────────
+  // ── Image insertion (toolbar button + clipboard paste) ───────────────────
 
-  useEffect(() => {
-    const handler = async () => {
-      const { activeNotebook } = useNotebookStore.getState()
-      if (!activeNotebook) return
-      const result = await window.electronAPI.invoke<{ filePath: string } | null>(
-        IPC.IMAGE_IMPORT, { notebookId: activeNotebook.id }
-      )
-      if (result?.filePath) {
-        const container = containerRef.current
-        const vp = viewportRef.current
-        const cx = container ? (container.clientWidth  / 2 - vp.offsetX) / vp.scale : 400
-        const cy = container ? (container.clientHeight / 2 - vp.offsetY) / vp.scale : 600
-        await addImageToPage(result.filePath, cx, cy)
-      }
-    }
-    window.addEventListener('ink:import-image', handler as EventListener)
-    return () => window.removeEventListener('ink:import-image', handler as EventListener)
-  }, [addImageToPage, containerRef, viewportRef])
+  useImageInsertion(containerRef, viewportRef, addImageToPage)
 
-  // ── Clipboard paste — images (Bug 4) ─────────────────────────────────────
+  // ── Space + drag pan ─────────────────────────────────────────────────────
 
-  useEffect(() => {
-    const onPaste = async (e: ClipboardEvent) => {
-      const items = e.clipboardData?.items
-      if (!items) return
-      for (const item of Array.from(items)) {
-        if (!item.type.startsWith('image/')) continue
-        e.preventDefault()
-        const blob = item.getAsFile()
-        if (!blob) continue
-        const { activeNotebook } = useNotebookStore.getState()
-        if (!activeNotebook) return
-
-        const ext = item.type === 'image/jpeg' ? 'jpg'
-                  : item.type === 'image/gif'  ? 'gif'
-                  : item.type === 'image/webp' ? 'webp'
-                  : 'png'
-
-        const bytes = new Uint8Array(await blob.arrayBuffer())
-        const result = await window.electronAPI.invoke<{ filePath: string }>(
-          IPC.IMAGE_PASTE, { notebookId: activeNotebook.id, bytes, ext }
-        )
-        if (result?.filePath) {
-          const container = containerRef.current
-          const vp = viewportRef.current
-          const cx = container ? (container.clientWidth  / 2 - vp.offsetX) / vp.scale : 400
-          const cy = container ? (container.clientHeight / 2 - vp.offsetY) / vp.scale : 600
-          await addImageToPage(result.filePath, cx, cy)
-        }
-        break
-      }
-    }
-    document.addEventListener('paste', onPaste)
-    return () => document.removeEventListener('paste', onPaste)
-  }, [addImageToPage, containerRef, viewportRef])
+  useSpacePan(containerRef, viewportRef, applyTransform, 'crosshair')
 
   // ── Wheel: Ctrl+scroll → zoom, scroll → pan ───────────────────────────────
 
@@ -339,13 +275,14 @@ export default function PDFAnnotator({ toolSettingsRef }: PDFAnnotatorProps) {
       setViewport:      (vp) => { viewportRef.current = vp },
       onViewportChange: applyTransform,
       clampScale,
-      isPenActive:      () => isDrawingRef.current !== null,
+      isPenActive:      () => palm.penDown || isDrawingRef.current !== null,
+      shouldProcessTouch: (e) => palm.shouldProcess(e),
       inertiaDecay:     0.93,
       inertiaThreshold: 0.4,
     })
 
     return () => handler.dispose()
-  }, [applyTransform, isDrawingRef])
+  }, [applyTransform, isDrawingRef, palm])
 
   // ── Toolbar actions via window events ────────────────────────────────────
 
@@ -405,8 +342,9 @@ export default function PDFAnnotator({ toolSettingsRef }: PDFAnnotatorProps) {
     void exportAnnotatedPDF(activeNotebook.id, activeNotebook.name, pages)
   }, [activeNotebook, pages])
 
-  const onAddDuplicateImage = useCallback(async (src: PageImage) => {
-    await addImageToPage(src.src, src.x + src.width / 2 + 20, src.y + src.height / 2 + 20)
+  const onAddDuplicateImage = useCallback((src: PageImage) => {
+    addImageToPage(src.src, src.x + src.width / 2 + 20, src.y + src.height / 2 + 20)
+      .catch((e: unknown) => useNotebookStore.setState({ error: errorMessage(e) }))
   }, [addImageToPage])
 
   // ── Render ────────────────────────────────────────────────────────────────
